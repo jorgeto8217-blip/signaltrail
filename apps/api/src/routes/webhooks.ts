@@ -1,0 +1,193 @@
+import { createHash } from "node:crypto";
+import type { FastifyInstance } from "fastify";
+import { z } from "zod";
+import { requireMembership } from "../auth/guard.js";
+import {
+  deliveryConflict,
+  invalidCursor,
+  invalidRequest,
+  invalidSignature,
+  invalidWebhook,
+  repositoryMismatch,
+  repositoryNotFound,
+} from "../errors.js";
+import { looksLikeId, newId } from "../ids.js";
+import { repositoryKey, type DeliveryCursor, type DeliveryRecord, type Store } from "../store/types.js";
+import { verifySignature } from "../webhooks/signature.js";
+
+/** GitHub caps webhook payloads at 25 MB; SignalTrail only needs deployment and CI events. */
+export const MAX_WEBHOOK_BODY_BYTES = 5 * 1024 * 1024;
+
+const EVENT_NAME = /^[a-z_]{1,64}$/;
+const DELIVERY_ID = /^[A-Za-z0-9-]{1,100}$/;
+
+/** Where GitHub sends deliveries for one repository connection. */
+export function webhookPath(repositoryId: string): string {
+  return `/v1/webhooks/github/${repositoryId}`;
+}
+
+type HookParams = { repositoryId: string };
+type RepoParams = { workspaceId: string; repositoryId: string };
+
+const ListDeliveriesQuery = z
+  .object({
+    limit: z.coerce.number().int().min(1).max(100).default(25),
+    cursor: z.string().min(1).max(512).optional(),
+  })
+  .strict();
+
+const deliveryView = (d: DeliveryRecord) => ({
+  id: d.id,
+  repositoryId: d.repositoryId,
+  deliveryId: d.deliveryId,
+  event: d.event,
+  action: d.action,
+  payloadSha256: d.payloadSha256,
+  payloadBytes: d.payloadBytes,
+  receivedAt: d.receivedAt.toISOString(),
+  lastReceivedAt: d.lastReceivedAt.toISOString(),
+  receiveCount: d.receiveCount,
+  processing: {
+    status: d.processing.status,
+    attempts: d.processing.attempts,
+    processedAt: d.processing.processedAt?.toISOString() ?? null,
+    note: d.processing.note,
+    eventId: d.processing.eventId,
+    retryAfter: d.processing.retryAfter?.toISOString() ?? null,
+  },
+});
+
+export function encodeDeliveryCursor(d: DeliveryRecord): string {
+  return Buffer.from(JSON.stringify([d.receivedAt.toISOString(), d.id])).toString("base64url");
+}
+
+/** Returns null for anything that is not a cursor this API issued. */
+export function decodeDeliveryCursor(cursor: string): DeliveryCursor | null {
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+    if (!Array.isArray(parsed) || parsed.length !== 2 || !parsed.every((p) => typeof p === "string")) return null;
+    const [receivedAt, id] = parsed as [string, string];
+    if (Number.isNaN(Date.parse(receivedAt)) || new Date(receivedAt).toISOString() !== receivedAt) return null;
+    if (!looksLikeId("dlv", id)) return null;
+    return { receivedAt, id };
+  } catch {
+    return null;
+  }
+}
+
+function header(value: string | string[] | undefined): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+/**
+ * GitHub webhook receiver. There is no bearer token: the HMAC-SHA256
+ * signature over the exact request bytes, under the connection's secret, is
+ * the only credential, so it is checked before the body is parsed or any
+ * header is trusted.
+ */
+export function registerWebhookRoutes(app: FastifyInstance, store: Store): void {
+  void app.register(async (scope) => {
+    // Keep the raw bytes in this scope only: the signature covers them exactly,
+    // and re-serialized JSON would not match.
+    scope.removeAllContentTypeParsers();
+    scope.addContentTypeParser("application/json", { parseAs: "buffer" }, (_request, body, done) => done(null, body));
+
+    scope.post<{ Params: HookParams; Body: Buffer }>(
+      "/v1/webhooks/github/:repositoryId",
+      { bodyLimit: MAX_WEBHOOK_BODY_BYTES },
+      async (request, reply) => {
+        const { repositoryId } = request.params;
+        const target = looksLikeId("repo", repositoryId) ? await store.findWebhookTarget(repositoryId) : null;
+        const body = Buffer.isBuffer(request.body) ? request.body : Buffer.alloc(0);
+        const signature = header(request.headers["x-hub-signature-256"]);
+        if (target === null || target.secret === null || !verifySignature(target.secret, body, signature)) {
+          throw invalidSignature();
+        }
+
+        const event = header(request.headers["x-github-event"]);
+        const deliveryId = header(request.headers["x-github-delivery"]);
+        if (event === undefined || !EVENT_NAME.test(event)) {
+          throw invalidWebhook("The X-GitHub-Event header is missing or malformed.");
+        }
+        if (deliveryId === undefined || !DELIVERY_ID.test(deliveryId)) {
+          throw invalidWebhook("The X-GitHub-Delivery header is missing or malformed.");
+        }
+
+        let payload: unknown;
+        try {
+          payload = JSON.parse(body.toString("utf8"));
+        } catch {
+          throw invalidWebhook("The payload is not valid JSON.");
+        }
+        if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+          throw invalidWebhook("The payload must be a JSON object.");
+        }
+
+        // A correctly signed delivery for another repository means the secret was
+        // reused across hooks; refuse it rather than file events under the wrong repository.
+        const fullName = (payload as { repository?: { full_name?: unknown } }).repository?.full_name;
+        const { repository } = target;
+        if (typeof fullName !== "string" || fullName.toLowerCase() !== repositoryKey(repository.owner, repository.name)) {
+          throw repositoryMismatch();
+        }
+
+        const data = { repositoryId: repository.id, event, deliveryId };
+        // ping only confirms the hook is set up; there is nothing to normalize.
+        if (event === "ping") return { data: { ...data, status: "pong" } };
+
+        const action = (payload as { action?: unknown }).action;
+        const result = await store.recordDelivery({
+          id: newId("dlv"),
+          workspaceId: repository.workspaceId,
+          repositoryId: repository.id,
+          deliveryId,
+          event,
+          action: typeof action === "string" && action.length >= 1 && action.length <= 100 ? action : null,
+          payload: body,
+          payloadSha256: createHash("sha256").update(body).digest("hex"),
+        });
+        const { delivery } = result;
+        request.log.info(
+          { repositoryId: repository.id, workspaceId: repository.workspaceId, event, deliveryId, outcome: result.outcome, recordId: delivery.id },
+          "webhook delivery recorded",
+        );
+        if (result.outcome === "conflict") throw deliveryConflict(delivery.id);
+
+        // GitHub only needs a 2xx; 202 marks a new delivery, 200 a redelivery that changed nothing.
+        reply.code(result.outcome === "created" ? 202 : 200);
+        const status = result.outcome === "created" ? "accepted" : "duplicate";
+        return { data: { ...data, status, recordId: delivery.id, receiveCount: delivery.receiveCount } };
+      },
+    );
+  });
+
+  // What arrived for a repository, newest first, without payloads.
+  app.get<{ Params: RepoParams }>(
+    "/v1/workspaces/:workspaceId/repositories/:repositoryId/webhook-deliveries",
+    async (request) => {
+      const { workspaceId, repositoryId } = request.params;
+      await requireMembership(request, store, workspaceId, "viewer");
+      const repository = looksLikeId("repo", repositoryId) ? await store.findRepository(workspaceId, repositoryId) : null;
+      if (repository === null) throw repositoryNotFound();
+
+      const parsed = ListDeliveriesQuery.safeParse(request.query ?? {});
+      if (!parsed.success) {
+        throw invalidRequest(parsed.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })));
+      }
+      const { cursor, limit } = parsed.data;
+      const before = cursor === undefined ? undefined : decodeDeliveryCursor(cursor);
+      if (before === null) throw invalidCursor();
+
+      const page = await store.listDeliveries(workspaceId, repositoryId, {
+        ...(before === undefined ? {} : { before }),
+        limit: limit + 1,
+      });
+      const items = page.slice(0, limit);
+      const last = items.at(-1);
+      return {
+        data: items.map(deliveryView),
+        nextCursor: page.length > limit && last !== undefined ? encodeDeliveryCursor(last) : null,
+      };
+    },
+  );
+}

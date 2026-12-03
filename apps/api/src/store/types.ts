@@ -1,0 +1,279 @@
+import type { EventKind, NormalizedEvent } from "@signaltrail/contracts";
+import type { WorkspaceRole } from "../auth/roles.js";
+import type { EventCursor } from "../events/canonical.js";
+
+export interface UserRecord {
+  id: string;
+  email: string;
+  displayName: string;
+}
+
+export interface WorkspaceRecord {
+  id: string;
+  name: string;
+  createdAt: Date;
+}
+
+export interface MembershipRecord {
+  workspaceId: string;
+  userId: string;
+  role: WorkspaceRole;
+  createdAt: Date;
+}
+
+export interface MemberRecord extends MembershipRecord {
+  email: string;
+  displayName: string;
+}
+
+export interface RepositoryRecord {
+  id: string;
+  workspaceId: string;
+  owner: string;
+  name: string;
+  createdById: string;
+  createdAt: Date;
+  /** When the current webhook secret was set; null while webhooks are not configured. */
+  webhookSecretSetAt: Date | null;
+}
+
+/** What the webhook receiver needs to authenticate a delivery for a repository connection. */
+export interface WebhookTarget {
+  repository: RepositoryRecord;
+  secret: string | null;
+}
+
+/** A stored event: the canonical contract event plus where SignalTrail filed it. */
+export interface EventRecord {
+  event: NormalizedEvent;
+  repositoryId: string;
+  recordedAt: Date;
+}
+
+/**
+ * - created:   stored now
+ * - duplicate: the same event (same ID, identical content) was already stored
+ * - conflict:  the ID or the source object is already stored with different content;
+ *              the stored event is kept, `existingIds` names it
+ */
+export type InsertEventResult =
+  | { outcome: "created" | "duplicate" }
+  | { outcome: "conflict"; existingIds: string[] };
+
+export interface EventQuery {
+  /** Return events strictly after this timeline position. */
+  after?: EventCursor;
+  limit: number;
+  kind?: EventKind;
+  commitSha?: string;
+  repositoryId?: string;
+}
+
+/** A stored webhook delivery, without its payload bytes. */
+export interface DeliveryRecord {
+  id: string;
+  workspaceId: string;
+  repositoryId: string;
+  /** GitHub's X-GitHub-Delivery GUID; kept when GitHub redelivers. */
+  deliveryId: string;
+  event: string;
+  action: string | null;
+  payloadSha256: string;
+  payloadBytes: number;
+  receivedAt: Date;
+  lastReceivedAt: Date;
+  /** How many times this delivery arrived, counting the first. */
+  receiveCount: number;
+  processing: DeliveryProcessing;
+}
+
+/**
+ * Where a delivery is in normalization:
+ * - pending:    waiting for the worker (or for a retry after an error)
+ * - normalized: produced the event `eventId`
+ * - duplicate:  describes an event another delivery already produced (`eventId`)
+ * - ignored:    nothing to record (another action or event type); `note` says why
+ * - failed:     the payload cannot be normalized, or retries ran out; `note` says why
+ * Every status except pending is final.
+ */
+export const PROCESSING_STATUSES = ["pending", "normalized", "duplicate", "ignored", "failed"] as const;
+export type ProcessingStatus = (typeof PROCESSING_STATUSES)[number];
+
+export interface DeliveryProcessing {
+  status: ProcessingStatus;
+  /** Normalization attempts so far, successful or not. */
+  attempts: number;
+  /** When the status became final; null while pending. */
+  processedAt: Date | null;
+  /** Why it was ignored or failed, or the last error while a retry is pending. */
+  note: string | null;
+  eventId: string | null;
+  /** While pending after an error: not retried before this time. */
+  retryAfter: Date | null;
+}
+
+/** A delivery handed to the normalizer, with its exact payload bytes. */
+export interface PendingDelivery {
+  id: string;
+  workspaceId: string;
+  repositoryId: string;
+  deliveryId: string;
+  event: string;
+  action: string | null;
+  payload: Buffer;
+  receivedAt: Date;
+  attempts: number;
+}
+
+/** What the normalizer decided for one delivery. */
+export type DeliveryDecision =
+  | { outcome: "event"; event: NormalizedEvent; fingerprint: string }
+  | { outcome: "ignored" | "failed"; note: string };
+
+/** Raised when processing a claimed delivery throws; nothing from that attempt is kept. */
+export class DeliveryProcessingError extends Error {
+  constructor(
+    readonly recordId: string,
+    /** Attempts the delivery had before this one. */
+    readonly previousAttempts: number,
+    cause: unknown,
+  ) {
+    super(`processing webhook delivery ${recordId} failed: ${cause instanceof Error ? cause.message : String(cause)}`, {
+      cause,
+    });
+    this.name = "DeliveryProcessingError";
+  }
+}
+
+/** The final processing fields for a decision, given what storing its event returned. */
+export function settleDelivery(
+  decision: DeliveryDecision,
+  stored: InsertEventResult | null,
+): { status: Exclude<ProcessingStatus, "pending">; note: string | null; eventId: string | null } {
+  if (decision.outcome !== "event") return { status: decision.outcome, note: decision.note, eventId: null };
+  const eventId = decision.event.id;
+  if (stored === null) throw new Error("an event decision needs the insert result");
+  if (stored.outcome !== "conflict") {
+    return { status: stored.outcome === "created" ? "normalized" : "duplicate", note: null, eventId };
+  }
+  // Event IDs come from the source object, so the same object seen in another
+  // delivery collides on its own ID only: that is a duplicate, not new evidence.
+  if (stored.existingIds.length === 1 && stored.existingIds[0] === eventId) {
+    return { status: "duplicate", note: "already recorded from another delivery", eventId };
+  }
+  return { status: "failed", note: `conflicts with stored events ${stored.existingIds.join(", ")}`, eventId: null };
+}
+
+export interface NewDelivery {
+  id: string;
+  workspaceId: string;
+  repositoryId: string;
+  deliveryId: string;
+  event: string;
+  action: string | null;
+  payload: Buffer;
+  payloadSha256: string;
+}
+
+/**
+ * - created:   stored now
+ * - duplicate: the same delivery (ID, event and payload) was already stored;
+ *              its receive count went up
+ * - conflict:  the delivery ID is already stored with a different event or payload;
+ *              the stored delivery is kept unchanged
+ */
+export type RecordDeliveryResult = { outcome: "created" | "duplicate" | "conflict"; delivery: DeliveryRecord };
+
+/** Newest first: (receivedAt, id) descending. */
+export interface DeliveryCursor {
+  receivedAt: string;
+  id: string;
+}
+
+export interface DeliveryQuery {
+  /** Return deliveries strictly older than this position. */
+  before?: DeliveryCursor;
+  limit: number;
+}
+
+export type DeleteRepositoryResult = "deleted" | "not_found" | "has_events";
+
+export type RoleChangeResult = "updated" | "not_member" | "last_owner";
+export type RemoveMemberResult = "removed" | "not_member" | "last_owner";
+
+/**
+ * Persistence used by the API. Every workspace-owned read and write takes the
+ * workspace ID, so a query cannot reach another tenant's rows by record ID alone.
+ */
+export interface Store {
+  findUserByTokenHash(tokenHash: string): Promise<UserRecord | null>;
+  findUserByEmail(email: string): Promise<UserRecord | null>;
+
+  createWorkspace(input: { id: string; name: string; ownerId: string }): Promise<WorkspaceRecord>;
+  findWorkspace(workspaceId: string): Promise<WorkspaceRecord | null>;
+  listWorkspacesForUser(userId: string): Promise<(WorkspaceRecord & { role: WorkspaceRole })[]>;
+
+  findMembership(workspaceId: string, userId: string): Promise<MembershipRecord | null>;
+  listMembers(workspaceId: string): Promise<MemberRecord[]>;
+  /** Returns null when the user is already a member. */
+  addMember(workspaceId: string, userId: string, role: WorkspaceRole): Promise<MembershipRecord | null>;
+  /** Refuses to demote the workspace's last owner. */
+  changeRole(workspaceId: string, userId: string, role: WorkspaceRole): Promise<RoleChangeResult>;
+  /** Refuses to remove the workspace's last owner. */
+  removeMember(workspaceId: string, userId: string): Promise<RemoveMemberResult>;
+
+  listRepositories(workspaceId: string): Promise<RepositoryRecord[]>;
+  findRepository(workspaceId: string, repositoryId: string): Promise<RepositoryRecord | null>;
+  /** Returns null when the workspace already has this owner/name (case-insensitive). */
+  createRepository(input: Omit<RepositoryRecord, "createdAt" | "webhookSecretSetAt">): Promise<RepositoryRecord | null>;
+  /** Replaces the repository's webhook secret; null when the repository is not in this workspace. */
+  setWebhookSecret(workspaceId: string, repositoryId: string, secret: string): Promise<RepositoryRecord | null>;
+  /**
+   * Looks a connection up by ID alone, for the unauthenticated webhook
+   * receiver; the caller must verify the delivery signature before trusting
+   * anything else in the request.
+   */
+  findWebhookTarget(repositoryId: string): Promise<WebhookTarget | null>;
+  findRepositoryByName(workspaceId: string, owner: string, name: string): Promise<RepositoryRecord | null>;
+  /** Refuses to delete a repository that still has events or webhook deliveries. */
+  deleteRepository(workspaceId: string, repositoryId: string): Promise<DeleteRepositoryResult>;
+
+  /** Stores a canonical event once; `fingerprint` decides duplicate vs conflict. */
+  insertEvent(input: { event: NormalizedEvent; repositoryId: string; fingerprint: string }): Promise<InsertEventResult>;
+  /** Events in stable timeline order (see `compareEvents` in the contract). */
+  listEvents(workspaceId: string, query: EventQuery): Promise<EventRecord[]>;
+  findEvent(workspaceId: string, eventId: string): Promise<EventRecord | null>;
+
+  /** Stores a verified delivery once per (workspace, repository, delivery ID); atomic under concurrent redeliveries. */
+  recordDelivery(input: NewDelivery): Promise<RecordDeliveryResult>;
+  /** A repository's deliveries, newest first. */
+  listDeliveries(workspaceId: string, repositoryId: string, query: DeliveryQuery): Promise<DeliveryRecord[]>;
+
+  /**
+   * Claims the oldest pending delivery that is due (skipping ones another
+   * worker holds), asks `decide` what it means, and in one transaction stores
+   * the event (if any) and the delivery's final status. Returns null when
+   * nothing is due. If anything throws, nothing is stored and a
+   * `DeliveryProcessingError` names the delivery.
+   */
+  processNextDelivery(decide: (delivery: PendingDelivery) => DeliveryDecision, now: Date): Promise<DeliveryRecord | null>;
+  /**
+   * Counts a failed attempt: the delivery stays pending until `retryAfter`, or
+   * becomes `failed` once it has had `maxAttempts` attempts.
+   */
+  recordProcessingError(
+    recordId: string,
+    input: { note: string; retryAfter: Date; maxAttempts: number; now: Date },
+  ): Promise<DeliveryRecord | null>;
+}
+
+/** GitHub owner and repository names are case-insensitive. */
+export function repositoryKey(owner: string, name: string): string {
+  return `${owner}/${name}`.toLowerCase();
+}
+
+/** Stable member order: role (owners first), then email. */
+export function compareMembers(a: MemberRecord, b: MemberRecord): number {
+  const order = { owner: 0, maintainer: 1, viewer: 2 } as const;
+  return order[a.role] - order[b.role] || a.email.localeCompare(b.email);
+}

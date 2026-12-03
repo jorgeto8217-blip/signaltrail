@@ -1,0 +1,167 @@
+// SignalTrail relational schema. Every tenant-owned row carries workspace_id,
+// and child rows reference their workspace through composite keys so a record
+// can never point at another workspace's data.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// viewer < maintainer < owner; each role includes the ones before it.
+enum WorkspaceRole {
+  viewer
+  maintainer
+  owner
+
+  @@map("workspace_role")
+}
+
+model User {
+  id          String       @id
+  email       String       @unique
+  displayName String       @map("display_name")
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  memberships Membership[]
+  apiTokens   ApiToken[]
+  connectedRepositories RepositoryConnection[]
+
+  @@map("users")
+}
+
+/// Only the SHA-256 of a token is stored; the plain token is shown once.
+model ApiToken {
+  id         String    @id
+  userId     String    @map("user_id")
+  tokenHash  String    @unique @map("token_hash")
+  label      String
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz(3)
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("api_tokens")
+}
+
+model Workspace {
+  id           String                 @id
+  name         String
+  createdAt    DateTime               @default(now()) @map("created_at") @db.Timestamptz(3)
+  memberships  Membership[]
+  repositories RepositoryConnection[]
+  events       NormalizedEvent[]
+  deliveries   WebhookDelivery[]
+
+  @@map("workspaces")
+}
+
+model Membership {
+  workspaceId String        @map("workspace_id")
+  userId      String        @map("user_id")
+  role        WorkspaceRole
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  workspace   Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user        User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([workspaceId, userId])
+  @@index([userId])
+  @@map("memberships")
+}
+
+/// A GitHub repository a workspace accepts events from. `fullNameKey` is the
+/// lower-cased "owner/name" (GitHub names are case-insensitive), unique per
+/// workspace.
+model RepositoryConnection {
+  id          String    @id
+  workspaceId String    @map("workspace_id")
+  owner       String
+  name        String
+  fullNameKey String    @map("full_name_key")
+  createdById String    @map("created_by_id")
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  /// HMAC key GitHub signs deliveries with. Never returned after it is set.
+  webhookSecret      String?   @map("webhook_secret")
+  webhookSecretSetAt DateTime? @map("webhook_secret_set_at") @db.Timestamptz(3)
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  createdBy   User      @relation(fields: [createdById], references: [id])
+  events      NormalizedEvent[]
+  deliveries  WebhookDelivery[]
+
+  @@unique([workspaceId, fullNameKey])
+  @@unique([workspaceId, id])
+  @@map("repository_connections")
+}
+
+/// A normalized event (contract: packages/contracts). Rows are append-only (a
+/// trigger rejects UPDATE). The key is per workspace, and
+/// (workspace, source, kind, source_id) identifies the source object, so a
+/// redelivery can never create a second event. A repository connection that
+/// still has events cannot be deleted (NO ACTION), so evidence is not lost.
+/// Timeline order is (occurred_at, source, source_id, id), compared bytewise.
+model NormalizedEvent {
+  workspaceId     String               @map("workspace_id")
+  id              String
+  repositoryId    String               @map("repository_id")
+  source          String
+  sourceId        String               @map("source_id")
+  kind            String
+  occurredAt      DateTime             @map("occurred_at") @db.Timestamptz(3)
+  /// Owner and name exactly as the source reported them.
+  repositoryOwner String               @map("repository_owner")
+  repositoryName  String               @map("repository_name")
+  commitSha       String?              @map("commit_sha")
+  data            Json
+  deliveryId      String               @map("delivery_id")
+  receivedAt      DateTime             @map("received_at") @db.Timestamptz(3)
+  fixture         String?
+  /// SHA-256 of the canonical event; tells a redelivery from a conflicting one.
+  fingerprint     String
+  recordedAt      DateTime             @default(now()) @map("recorded_at") @db.Timestamptz(3)
+  workspace       Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  repository      RepositoryConnection @relation(fields: [workspaceId, repositoryId], references: [workspaceId, id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@id([workspaceId, id])
+  @@unique([workspaceId, source, kind, sourceId])
+  @@index([workspaceId, occurredAt, source, sourceId, id])
+  @@index([workspaceId, commitSha])
+  @@index([workspaceId, repositoryId])
+  @@map("normalized_events")
+}
+
+/// A verified GitHub webhook delivery (ping excepted), stored before the
+/// receiver answers. GitHub reuses X-GitHub-Delivery when it redelivers, so
+/// (workspace, repository, deliveryId) is unique and a redelivery only bumps
+/// receiveCount / lastReceivedAt; a trigger keeps everything else immutable.
+/// `payload` holds the exact signed bytes; the worker normalizes it later.
+model WebhookDelivery {
+  id             String               @id
+  workspaceId    String               @map("workspace_id")
+  repositoryId   String               @map("repository_id")
+  deliveryId     String               @map("delivery_id")
+  event          String
+  action         String?
+  payload        Bytes
+  payloadSha256  String               @map("payload_sha256")
+  receivedAt     DateTime             @default(now()) @map("received_at") @db.Timestamptz(3)
+  lastReceivedAt DateTime             @default(now()) @map("last_received_at") @db.Timestamptz(3)
+  receiveCount   Int                  @default(1) @map("receive_count")
+  /// pending → normalized | duplicate | ignored | failed (final). The worker
+  /// claims pending rows with FOR UPDATE SKIP LOCKED.
+  processingStatus   String    @default("pending") @map("processing_status")
+  processingAttempts Int       @default(0) @map("processing_attempts")
+  processedAt        DateTime? @map("processed_at") @db.Timestamptz(3)
+  processingNote     String?   @map("processing_note")
+  /// The event this delivery produced or duplicated (same workspace).
+  eventId            String?   @map("event_id")
+  retryAfter         DateTime? @map("retry_after") @db.Timestamptz(3)
+  workspace      Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  repository     RepositoryConnection @relation(fields: [workspaceId, repositoryId], references: [workspaceId, id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([workspaceId, repositoryId, deliveryId])
+  @@index([workspaceId, repositoryId, receivedAt, id])
+  @@index([processingStatus, receivedAt, id])
+  @@map("webhook_deliveries")
+}

@@ -1,0 +1,80 @@
+/** An error that maps directly to an HTTP response with a stable error code. */
+export class HttpError extends Error {
+  constructor(
+    readonly statusCode: number,
+    readonly code: string,
+    message: string,
+    /** Extra machine-readable context, sent as `error.details`. */
+    readonly details?: unknown,
+  ) {
+    super(message);
+    this.name = "HttpError";
+  }
+}
+
+export const unauthorized = () => new HttpError(401, "unauthorized", "A valid API token is required.");
+
+/**
+ * Non-members get the same answer as for a workspace that does not exist, so
+ * workspace IDs cannot be probed from another tenant.
+ */
+export const workspaceNotFound = () => new HttpError(404, "workspace_not_found", "Workspace not found.");
+
+export const forbidden = (required: string) =>
+  new HttpError(403, "forbidden", `This action requires the ${required} role.`);
+
+export const invalidRequest = (issues: unknown) =>
+  new HttpError(400, "invalid_request", "The request is invalid.", { issues });
+
+export const userNotFound = () => new HttpError(404, "user_not_found", "No user with that email.");
+
+export const memberNotFound = () => new HttpError(404, "member_not_found", "Member not found.");
+
+export const alreadyMember = () =>
+  new HttpError(409, "already_member", "That user is already a member of this workspace.");
+
+export const lastOwner = () =>
+  new HttpError(409, "last_owner", "A workspace must keep at least one owner.");
+
+export const repositoryNotFound = () => new HttpError(404, "repository_not_found", "Repository not found.");
+
+export const repositoryExists = () =>
+  new HttpError(409, "repository_exists", "This repository is already connected to the workspace.");
+
+export const repositoryHasEvents = () =>
+  new HttpError(
+    409,
+    "repository_has_events",
+    "This repository has stored events or webhook deliveries; they are evidence and are kept, so it cannot be disconnected.",
+  );
+
+export const eventNotFound = () => new HttpError(404, "event_not_found", "Event not found.");
+
+export const invalidEvents = (issues: unknown) =>
+  new HttpError(422, "invalid_events", "Some events cannot be stored in this workspace.", { issues });
+
+export const invalidCursor = () => new HttpError(400, "invalid_cursor", "The cursor is not valid.");
+
+/**
+ * Unknown repository, webhooks not configured, missing or wrong signature: all
+ * get this one answer, so the receiver reveals nothing to an unsigned caller.
+ */
+export const invalidSignature = () =>
+  new HttpError(401, "invalid_signature", "The webhook signature is missing or does not match.");
+
+export const invalidWebhook = (message: string) => new HttpError(400, "invalid_webhook", message);
+
+export const repositoryMismatch = () =>
+  new HttpError(
+    422,
+    "repository_mismatch",
+    "The payload is for a different repository than the one this webhook URL belongs to.",
+  );
+
+export const deliveryConflict = (recordId: string) =>
+  new HttpError(
+    409,
+    "delivery_conflict",
+    "This delivery ID was already received with a different event or payload; the first one is kept.",
+    { recordId },
+  );
