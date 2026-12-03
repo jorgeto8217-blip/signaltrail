@@ -45,7 +45,7 @@ export const repositoryHasEvents = () =>
   new HttpError(
     409,
     "repository_has_events",
-    "This repository has stored events; they are evidence and are kept, so it cannot be disconnected.",
+    "This repository has stored events or webhook deliveries; they are evidence and are kept, so it cannot be disconnected.",
   );
 
 export const eventNotFound = () => new HttpError(404, "event_not_found", "Event not found.");
@@ -69,4 +69,12 @@ export const repositoryMismatch = () =>
     422,
     "repository_mismatch",
     "The payload is for a different repository than the one this webhook URL belongs to.",
+  );
+
+export const deliveryConflict = (recordId: string) =>
+  new HttpError(
+    409,
+    "delivery_conflict",
+    "This delivery ID was already received with a different event or payload; the first one is kept.",
+    { recordId },
   );

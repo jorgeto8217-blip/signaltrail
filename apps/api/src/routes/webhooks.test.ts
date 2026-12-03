@@ -80,7 +80,8 @@ describe("webhook secrets", () => {
     const next = rotated.json().data.webhook.secret as string;
     expect(next).not.toBe(secret);
     expect((await deliver(path, body, signedHeaders(secret, body))).statusCode).toBe(401);
-    expect((await deliver(path, body, signedHeaders(next, body))).statusCode).toBe(202);
+    // Same delivery ID and bytes as the first: already recorded.
+    expect((await deliver(path, body, signedHeaders(next, body))).statusCode).toBe(200);
   });
 });
 
@@ -94,7 +95,9 @@ describe("webhook receiver", () => {
       repositoryId: acmeRepo,
       event: "deployment_status",
       deliveryId: DELIVERY,
-      status: "verified",
+      status: "accepted",
+      recordId: expect.stringMatching(/^dlv_[a-z0-9]{20}$/),
+      receiveCount: 1,
     });
   });
 

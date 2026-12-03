@@ -69,6 +69,55 @@ export interface EventQuery {
   repositoryId?: string;
 }
 
+/** A stored webhook delivery, without its payload bytes. */
+export interface DeliveryRecord {
+  id: string;
+  workspaceId: string;
+  repositoryId: string;
+  /** GitHub's X-GitHub-Delivery GUID; kept when GitHub redelivers. */
+  deliveryId: string;
+  event: string;
+  action: string | null;
+  payloadSha256: string;
+  payloadBytes: number;
+  receivedAt: Date;
+  lastReceivedAt: Date;
+  /** How many times this delivery arrived, counting the first. */
+  receiveCount: number;
+}
+
+export interface NewDelivery {
+  id: string;
+  workspaceId: string;
+  repositoryId: string;
+  deliveryId: string;
+  event: string;
+  action: string | null;
+  payload: Buffer;
+  payloadSha256: string;
+}
+
+/**
+ * - created:   stored now
+ * - duplicate: the same delivery (ID, event and payload) was already stored;
+ *              its receive count went up
+ * - conflict:  the delivery ID is already stored with a different event or payload;
+ *              the stored delivery is kept unchanged
+ */
+export type RecordDeliveryResult = { outcome: "created" | "duplicate" | "conflict"; delivery: DeliveryRecord };
+
+/** Newest first: (receivedAt, id) descending. */
+export interface DeliveryCursor {
+  receivedAt: string;
+  id: string;
+}
+
+export interface DeliveryQuery {
+  /** Return deliveries strictly older than this position. */
+  before?: DeliveryCursor;
+  limit: number;
+}
+
 export type DeleteRepositoryResult = "deleted" | "not_found" | "has_events";
 
 export type RoleChangeResult = "updated" | "not_member" | "last_owner";
@@ -108,7 +157,7 @@ export interface Store {
    */
   findWebhookTarget(repositoryId: string): Promise<WebhookTarget | null>;
   findRepositoryByName(workspaceId: string, owner: string, name: string): Promise<RepositoryRecord | null>;
-  /** Refuses to delete a repository that still has events. */
+  /** Refuses to delete a repository that still has events or webhook deliveries. */
   deleteRepository(workspaceId: string, repositoryId: string): Promise<DeleteRepositoryResult>;
 
   /** Stores a canonical event once; `fingerprint` decides duplicate vs conflict. */
@@ -116,6 +165,11 @@ export interface Store {
   /** Events in stable timeline order (see `compareEvents` in the contract). */
   listEvents(workspaceId: string, query: EventQuery): Promise<EventRecord[]>;
   findEvent(workspaceId: string, eventId: string): Promise<EventRecord | null>;
+
+  /** Stores a verified delivery once per (workspace, repository, delivery ID); atomic under concurrent redeliveries. */
+  recordDelivery(input: NewDelivery): Promise<RecordDeliveryResult>;
+  /** A repository's deliveries, newest first. */
+  listDeliveries(workspaceId: string, repositoryId: string, query: DeliveryQuery): Promise<DeliveryRecord[]>;
 }
 
 /** GitHub owner and repository names are case-insensitive. */

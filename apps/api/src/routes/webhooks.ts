@@ -1,7 +1,18 @@
+import { createHash } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import { invalidSignature, invalidWebhook, repositoryMismatch } from "../errors.js";
-import { looksLikeId } from "../ids.js";
-import { repositoryKey, type Store } from "../store/types.js";
+import { z } from "zod";
+import { requireMembership } from "../auth/guard.js";
+import {
+  deliveryConflict,
+  invalidCursor,
+  invalidRequest,
+  invalidSignature,
+  invalidWebhook,
+  repositoryMismatch,
+  repositoryNotFound,
+} from "../errors.js";
+import { looksLikeId, newId } from "../ids.js";
+import { repositoryKey, type DeliveryCursor, type DeliveryRecord, type Store } from "../store/types.js";
 import { verifySignature } from "../webhooks/signature.js";
 
 /** GitHub caps webhook payloads at 25 MB; SignalTrail only needs deployment and CI events. */
@@ -16,6 +27,45 @@ export function webhookPath(repositoryId: string): string {
 }
 
 type HookParams = { repositoryId: string };
+type RepoParams = { workspaceId: string; repositoryId: string };
+
+const ListDeliveriesQuery = z
+  .object({
+    limit: z.coerce.number().int().min(1).max(100).default(25),
+    cursor: z.string().min(1).max(512).optional(),
+  })
+  .strict();
+
+const deliveryView = (d: DeliveryRecord) => ({
+  id: d.id,
+  repositoryId: d.repositoryId,
+  deliveryId: d.deliveryId,
+  event: d.event,
+  action: d.action,
+  payloadSha256: d.payloadSha256,
+  payloadBytes: d.payloadBytes,
+  receivedAt: d.receivedAt.toISOString(),
+  lastReceivedAt: d.lastReceivedAt.toISOString(),
+  receiveCount: d.receiveCount,
+});
+
+export function encodeDeliveryCursor(d: DeliveryRecord): string {
+  return Buffer.from(JSON.stringify([d.receivedAt.toISOString(), d.id])).toString("base64url");
+}
+
+/** Returns null for anything that is not a cursor this API issued. */
+export function decodeDeliveryCursor(cursor: string): DeliveryCursor | null {
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+    if (!Array.isArray(parsed) || parsed.length !== 2 || !parsed.every((p) => typeof p === "string")) return null;
+    const [receivedAt, id] = parsed as [string, string];
+    if (Number.isNaN(Date.parse(receivedAt)) || new Date(receivedAt).toISOString() !== receivedAt) return null;
+    if (!looksLikeId("dlv", id)) return null;
+    return { receivedAt, id };
+  } catch {
+    return null;
+  }
+}
 
 function header(value: string | string[] | undefined): string | undefined {
   return typeof value === "string" ? value : undefined;
@@ -73,15 +123,63 @@ export function registerWebhookRoutes(app: FastifyInstance, store: Store): void 
           throw repositoryMismatch();
         }
 
-        request.log.info(
-          { repositoryId: repository.id, workspaceId: repository.workspaceId, event, deliveryId },
-          "webhook delivery verified",
-        );
         const data = { repositoryId: repository.id, event, deliveryId };
+        // ping only confirms the hook is set up; there is nothing to normalize.
         if (event === "ping") return { data: { ...data, status: "pong" } };
-        reply.code(202);
-        return { data: { ...data, status: "verified" } };
+
+        const action = (payload as { action?: unknown }).action;
+        const result = await store.recordDelivery({
+          id: newId("dlv"),
+          workspaceId: repository.workspaceId,
+          repositoryId: repository.id,
+          deliveryId,
+          event,
+          action: typeof action === "string" && action.length >= 1 && action.length <= 100 ? action : null,
+          payload: body,
+          payloadSha256: createHash("sha256").update(body).digest("hex"),
+        });
+        const { delivery } = result;
+        request.log.info(
+          { repositoryId: repository.id, workspaceId: repository.workspaceId, event, deliveryId, outcome: result.outcome, recordId: delivery.id },
+          "webhook delivery recorded",
+        );
+        if (result.outcome === "conflict") throw deliveryConflict(delivery.id);
+
+        // GitHub only needs a 2xx; 202 marks a new delivery, 200 a redelivery that changed nothing.
+        reply.code(result.outcome === "created" ? 202 : 200);
+        const status = result.outcome === "created" ? "accepted" : "duplicate";
+        return { data: { ...data, status, recordId: delivery.id, receiveCount: delivery.receiveCount } };
       },
     );
   });
+
+  // What arrived for a repository, newest first, without payloads.
+  app.get<{ Params: RepoParams }>(
+    "/v1/workspaces/:workspaceId/repositories/:repositoryId/webhook-deliveries",
+    async (request) => {
+      const { workspaceId, repositoryId } = request.params;
+      await requireMembership(request, store, workspaceId, "viewer");
+      const repository = looksLikeId("repo", repositoryId) ? await store.findRepository(workspaceId, repositoryId) : null;
+      if (repository === null) throw repositoryNotFound();
+
+      const parsed = ListDeliveriesQuery.safeParse(request.query ?? {});
+      if (!parsed.success) {
+        throw invalidRequest(parsed.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })));
+      }
+      const { cursor, limit } = parsed.data;
+      const before = cursor === undefined ? undefined : decodeDeliveryCursor(cursor);
+      if (before === null) throw invalidCursor();
+
+      const page = await store.listDeliveries(workspaceId, repositoryId, {
+        ...(before === undefined ? {} : { before }),
+        limit: limit + 1,
+      });
+      const items = page.slice(0, limit);
+      const last = items.at(-1);
+      return {
+        data: items.map(deliveryView),
+        nextCursor: page.length > limit && last !== undefined ? encodeDeliveryCursor(last) : null,
+      };
+    },
+  );
 }

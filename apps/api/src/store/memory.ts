@@ -5,11 +5,15 @@ import {
   compareMembers,
   repositoryKey,
   type DeleteRepositoryResult,
+  type DeliveryQuery,
+  type DeliveryRecord,
   type EventQuery,
   type EventRecord,
   type InsertEventResult,
   type MemberRecord,
   type MembershipRecord,
+  type NewDelivery,
+  type RecordDeliveryResult,
   type RemoveMemberResult,
   type RepositoryRecord,
   type RoleChangeResult,
@@ -27,6 +31,7 @@ export class MemoryStore implements Store {
   private readonly repositories = new Map<string, RepositoryRecord & { key: string; secret: string | null }>();
   private readonly events = new Map<string, EventRecord & { fingerprint: string }>(); // "<ws>:<event id>"
   private readonly eventSources = new Map<string, string>(); // "<ws>:<source>:<kind>:<source id>" → event ID
+  private readonly deliveries = new Map<string, DeliveryRecord>(); // "<ws>:<repo>:<delivery id>"
   private clock = 0;
 
   /** Test helper: a user plus one API token hash. */
@@ -168,6 +173,9 @@ export class MemoryStore implements Store {
     for (const e of this.events.values()) {
       if (e.event.workspaceId === workspaceId && e.repositoryId === repositoryId) return "has_events";
     }
+    for (const d of this.deliveries.values()) {
+      if (d.workspaceId === workspaceId && d.repositoryId === repositoryId) return "has_events";
+    }
     this.repositories.delete(repositoryId);
     return "deleted";
   }
@@ -211,6 +219,43 @@ export class MemoryStore implements Store {
     const record = this.events.get(`${workspaceId}:${eventId}`);
     return record === undefined ? null : publicEvent(record);
   }
+
+  async recordDelivery(input: NewDelivery): Promise<RecordDeliveryResult> {
+    const key = `${input.workspaceId}:${input.repositoryId}:${input.deliveryId}`;
+    const stored = this.deliveries.get(key);
+    if (stored === undefined) {
+      const { payload, ...rest } = input;
+      const receivedAt = this.now();
+      const delivery = { ...rest, payloadBytes: payload.length, receivedAt, lastReceivedAt: receivedAt, receiveCount: 1 };
+      this.deliveries.set(key, delivery);
+      return { outcome: "created", delivery: { ...delivery } };
+    }
+    if (stored.event !== input.event || stored.payloadSha256 !== input.payloadSha256) {
+      return { outcome: "conflict", delivery: { ...stored } };
+    }
+    stored.receiveCount += 1;
+    stored.lastReceivedAt = this.now();
+    return { outcome: "duplicate", delivery: { ...stored } };
+  }
+
+  async listDeliveries(workspaceId: string, repositoryId: string, query: DeliveryQuery) {
+    const { before } = query;
+    return [...this.deliveries.values()]
+      .filter(
+        (d) =>
+          d.workspaceId === workspaceId &&
+          d.repositoryId === repositoryId &&
+          (before === undefined || compareDeliveries(d, { receivedAt: new Date(before.receivedAt), id: before.id }) < 0),
+      )
+      .sort((a, b) => -compareDeliveries(a, b))
+      .slice(0, query.limit)
+      .map((d) => ({ ...d }));
+  }
+}
+
+/** Ascending (receivedAt, id), ids compared bytewise. */
+function compareDeliveries(a: { receivedAt: Date; id: string }, b: { receivedAt: Date; id: string }): number {
+  return a.receivedAt.getTime() - b.receivedAt.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
 function publicEvent({ fingerprint: _fingerprint, ...record }: EventRecord & { fingerprint: string }): EventRecord {

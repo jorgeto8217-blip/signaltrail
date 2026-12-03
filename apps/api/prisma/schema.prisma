@@ -53,6 +53,7 @@ model Workspace {
   memberships  Membership[]
   repositories RepositoryConnection[]
   events       NormalizedEvent[]
+  deliveries   WebhookDelivery[]
 
   @@map("workspaces")
 }
@@ -87,6 +88,7 @@ model RepositoryConnection {
   workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   createdBy   User      @relation(fields: [createdById], references: [id])
   events      NormalizedEvent[]
+  deliveries  WebhookDelivery[]
 
   @@unique([workspaceId, fullNameKey])
   @@unique([workspaceId, id])
@@ -127,4 +129,29 @@ model NormalizedEvent {
   @@index([workspaceId, commitSha])
   @@index([workspaceId, repositoryId])
   @@map("normalized_events")
+}
+
+/// A verified GitHub webhook delivery (ping excepted), stored before the
+/// receiver answers. GitHub reuses X-GitHub-Delivery when it redelivers, so
+/// (workspace, repository, deliveryId) is unique and a redelivery only bumps
+/// receiveCount / lastReceivedAt; a trigger keeps everything else immutable.
+/// `payload` holds the exact signed bytes.
+model WebhookDelivery {
+  id             String               @id
+  workspaceId    String               @map("workspace_id")
+  repositoryId   String               @map("repository_id")
+  deliveryId     String               @map("delivery_id")
+  event          String
+  action         String?
+  payload        Bytes
+  payloadSha256  String               @map("payload_sha256")
+  receivedAt     DateTime             @default(now()) @map("received_at") @db.Timestamptz(3)
+  lastReceivedAt DateTime             @default(now()) @map("last_received_at") @db.Timestamptz(3)
+  receiveCount   Int                  @default(1) @map("receive_count")
+  workspace      Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  repository     RepositoryConnection @relation(fields: [workspaceId, repositoryId], references: [workspaceId, id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([workspaceId, repositoryId, deliveryId])
+  @@index([workspaceId, repositoryId, receivedAt, id])
+  @@map("webhook_deliveries")
 }

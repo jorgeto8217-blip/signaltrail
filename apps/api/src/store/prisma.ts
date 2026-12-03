@@ -5,9 +5,13 @@ import {
   compareMembers,
   repositoryKey,
   type DeleteRepositoryResult,
+  type DeliveryQuery,
+  type DeliveryRecord,
   type EventQuery,
   type EventRecord,
   type InsertEventResult,
+  type NewDelivery,
+  type RecordDeliveryResult,
   type RemoveMemberResult,
   type RepositoryRecord,
   type RoleChangeResult,
@@ -66,6 +70,39 @@ function toEventRecord(row: EventRow): EventRecord {
     },
   });
   return { event, repositoryId: row.repository_id, recordedAt: row.recorded_at };
+}
+
+interface DeliveryRow {
+  id: string;
+  workspace_id: string;
+  repository_id: string;
+  delivery_id: string;
+  event: string;
+  action: string | null;
+  payload_sha256: string;
+  payload_bytes: number;
+  received_at: Date;
+  last_received_at: Date;
+  receive_count: number;
+}
+
+const deliveryColumns = Prisma.sql`id, workspace_id, repository_id, delivery_id, event, action, payload_sha256,
+  octet_length(payload) AS payload_bytes, received_at, last_received_at, receive_count`;
+
+function toDeliveryRecord(row: DeliveryRow): DeliveryRecord {
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    repositoryId: row.repository_id,
+    deliveryId: row.delivery_id,
+    event: row.event,
+    action: row.action,
+    payloadSha256: row.payload_sha256,
+    payloadBytes: Number(row.payload_bytes),
+    receivedAt: row.received_at,
+    lastReceivedAt: row.last_received_at,
+    receiveCount: Number(row.receive_count),
+  };
 }
 
 function isUniqueViolation(error: unknown): boolean {
@@ -241,7 +278,7 @@ export class PrismaStore implements Store {
       const { count } = await this.db.repositoryConnection.deleteMany({ where: { workspaceId, id: repositoryId } });
       return count > 0 ? "deleted" : "not_found";
     } catch (error) {
-      // normalized_events references the connection with NO ACTION.
+      // normalized_events and webhook_deliveries reference the connection with NO ACTION.
       if (isForeignKeyViolation(error)) return "has_events";
       throw error;
     }
@@ -299,6 +336,48 @@ export class PrismaStore implements Store {
       SELECT ${eventColumns} FROM normalized_events WHERE workspace_id = ${workspaceId} AND id = ${eventId}`;
     const [row] = rows;
     return row === undefined ? null : toEventRecord(row);
+  }
+
+  async recordDelivery(input: NewDelivery): Promise<RecordDeliveryResult> {
+    // One statement: the unique key serialises concurrent redeliveries, so the
+    // first stores the row and the rest bump its counter. The WHERE keeps a
+    // delivery ID reused with other content from touching the stored row.
+    const upserted = await this.db.$queryRaw<(DeliveryRow & { inserted: boolean })[]>`
+      INSERT INTO webhook_deliveries AS d (id, workspace_id, repository_id, delivery_id, event, action, payload, payload_sha256)
+      VALUES (${input.id}, ${input.workspaceId}, ${input.repositoryId}, ${input.deliveryId}, ${input.event},
+        ${input.action}, ${input.payload}, ${input.payloadSha256})
+      ON CONFLICT (workspace_id, repository_id, delivery_id) DO UPDATE
+        SET receive_count = d.receive_count + 1,
+            last_received_at = GREATEST(d.last_received_at, CURRENT_TIMESTAMP)
+        WHERE d.event = EXCLUDED.event AND d.payload_sha256 = EXCLUDED.payload_sha256
+      RETURNING ${deliveryColumns}, (xmax = 0) AS inserted`;
+    const [row] = upserted;
+    if (row !== undefined) {
+      const { inserted, ...delivery } = row;
+      return { outcome: inserted ? "created" : "duplicate", delivery: toDeliveryRecord(delivery) };
+    }
+
+    const existing = await this.db.$queryRaw<DeliveryRow[]>`
+      SELECT ${deliveryColumns} FROM webhook_deliveries
+      WHERE workspace_id = ${input.workspaceId} AND repository_id = ${input.repositoryId}
+        AND delivery_id = ${input.deliveryId}`;
+    const [stored] = existing;
+    if (stored === undefined) throw new Error("webhook delivery vanished after a conflicting insert");
+    return { outcome: "conflict", delivery: toDeliveryRecord(stored) };
+  }
+
+  async listDeliveries(workspaceId: string, repositoryId: string, query: DeliveryQuery) {
+    const filters = [Prisma.sql`workspace_id = ${workspaceId}`, Prisma.sql`repository_id = ${repositoryId}`];
+    const { before } = query;
+    if (before !== undefined) {
+      filters.push(Prisma.sql`(received_at, id COLLATE "C") < (${new Date(before.receivedAt)}::timestamptz, ${before.id})`);
+    }
+    const rows = await this.db.$queryRaw<DeliveryRow[]>`
+      SELECT ${deliveryColumns} FROM webhook_deliveries
+      WHERE ${Prisma.join(filters, " AND ")}
+      ORDER BY received_at DESC, id COLLATE "C" DESC
+      LIMIT ${query.limit}`;
+    return rows.map(toDeliveryRecord);
   }
 }
 
