@@ -15,6 +15,7 @@
     "deps:down": "docker compose down",
     "db:deploy": "pnpm --filter @signaltrail/api db:deploy",
     "db:seed": "pnpm --filter @signaltrail/api db:seed",
+    "worker": "pnpm --filter @signaltrail/api worker",
     "fixtures:validate": "pnpm --filter @signaltrail/contracts fixtures:validate"
   },
   "devDependencies": {

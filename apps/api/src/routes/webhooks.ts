@@ -47,6 +47,14 @@ const deliveryView = (d: DeliveryRecord) => ({
   receivedAt: d.receivedAt.toISOString(),
   lastReceivedAt: d.lastReceivedAt.toISOString(),
   receiveCount: d.receiveCount,
+  processing: {
+    status: d.processing.status,
+    attempts: d.processing.attempts,
+    processedAt: d.processing.processedAt?.toISOString() ?? null,
+    note: d.processing.note,
+    eventId: d.processing.eventId,
+    retryAfter: d.processing.retryAfter?.toISOString() ?? null,
+  },
 });
 
 export function encodeDeliveryCursor(d: DeliveryRecord): string {

@@ -84,6 +84,84 @@ export interface DeliveryRecord {
   lastReceivedAt: Date;
   /** How many times this delivery arrived, counting the first. */
   receiveCount: number;
+  processing: DeliveryProcessing;
+}
+
+/**
+ * Where a delivery is in normalization:
+ * - pending:    waiting for the worker (or for a retry after an error)
+ * - normalized: produced the event `eventId`
+ * - duplicate:  describes an event another delivery already produced (`eventId`)
+ * - ignored:    nothing to record (another action or event type); `note` says why
+ * - failed:     the payload cannot be normalized, or retries ran out; `note` says why
+ * Every status except pending is final.
+ */
+export const PROCESSING_STATUSES = ["pending", "normalized", "duplicate", "ignored", "failed"] as const;
+export type ProcessingStatus = (typeof PROCESSING_STATUSES)[number];
+
+export interface DeliveryProcessing {
+  status: ProcessingStatus;
+  /** Normalization attempts so far, successful or not. */
+  attempts: number;
+  /** When the status became final; null while pending. */
+  processedAt: Date | null;
+  /** Why it was ignored or failed, or the last error while a retry is pending. */
+  note: string | null;
+  eventId: string | null;
+  /** While pending after an error: not retried before this time. */
+  retryAfter: Date | null;
+}
+
+/** A delivery handed to the normalizer, with its exact payload bytes. */
+export interface PendingDelivery {
+  id: string;
+  workspaceId: string;
+  repositoryId: string;
+  deliveryId: string;
+  event: string;
+  action: string | null;
+  payload: Buffer;
+  receivedAt: Date;
+  attempts: number;
+}
+
+/** What the normalizer decided for one delivery. */
+export type DeliveryDecision =
+  | { outcome: "event"; event: NormalizedEvent; fingerprint: string }
+  | { outcome: "ignored" | "failed"; note: string };
+
+/** Raised when processing a claimed delivery throws; nothing from that attempt is kept. */
+export class DeliveryProcessingError extends Error {
+  constructor(
+    readonly recordId: string,
+    /** Attempts the delivery had before this one. */
+    readonly previousAttempts: number,
+    cause: unknown,
+  ) {
+    super(`processing webhook delivery ${recordId} failed: ${cause instanceof Error ? cause.message : String(cause)}`, {
+      cause,
+    });
+    this.name = "DeliveryProcessingError";
+  }
+}
+
+/** The final processing fields for a decision, given what storing its event returned. */
+export function settleDelivery(
+  decision: DeliveryDecision,
+  stored: InsertEventResult | null,
+): { status: Exclude<ProcessingStatus, "pending">; note: string | null; eventId: string | null } {
+  if (decision.outcome !== "event") return { status: decision.outcome, note: decision.note, eventId: null };
+  const eventId = decision.event.id;
+  if (stored === null) throw new Error("an event decision needs the insert result");
+  if (stored.outcome !== "conflict") {
+    return { status: stored.outcome === "created" ? "normalized" : "duplicate", note: null, eventId };
+  }
+  // Event IDs come from the source object, so the same object seen in another
+  // delivery collides on its own ID only: that is a duplicate, not new evidence.
+  if (stored.existingIds.length === 1 && stored.existingIds[0] === eventId) {
+    return { status: "duplicate", note: "already recorded from another delivery", eventId };
+  }
+  return { status: "failed", note: `conflicts with stored events ${stored.existingIds.join(", ")}`, eventId: null };
 }
 
 export interface NewDelivery {
@@ -170,6 +248,23 @@ export interface Store {
   recordDelivery(input: NewDelivery): Promise<RecordDeliveryResult>;
   /** A repository's deliveries, newest first. */
   listDeliveries(workspaceId: string, repositoryId: string, query: DeliveryQuery): Promise<DeliveryRecord[]>;
+
+  /**
+   * Claims the oldest pending delivery that is due (skipping ones another
+   * worker holds), asks `decide` what it means, and in one transaction stores
+   * the event (if any) and the delivery's final status. Returns null when
+   * nothing is due. If anything throws, nothing is stored and a
+   * `DeliveryProcessingError` names the delivery.
+   */
+  processNextDelivery(decide: (delivery: PendingDelivery) => DeliveryDecision, now: Date): Promise<DeliveryRecord | null>;
+  /**
+   * Counts a failed attempt: the delivery stays pending until `retryAfter`, or
+   * becomes `failed` once it has had `maxAttempts` attempts.
+   */
+  recordProcessingError(
+    recordId: string,
+    input: { note: string; retryAfter: Date; maxAttempts: number; now: Date },
+  ): Promise<DeliveryRecord | null>;
 }
 
 /** GitHub owner and repository names are case-insensitive. */

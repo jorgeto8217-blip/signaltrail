@@ -71,21 +71,6 @@ importers:
         specifier: ^2.1.5
         version: 2.1.9(@types/node@20.19.43)
 
-  apps/worker:
-    devDependencies:
-      '@types/node':
-        specifier: ^20.17.0
-        version: 20.19.43
-      tsx:
-        specifier: ^4.19.2
-        version: 4.23.15
-      typescript:
-        specifier: ^5.6.3
-        version: 5.9.3
-      vitest:
-        specifier: ^2.1.5
-        version: 2.1.9(@types/node@20.19.43)
-
   packages/contracts:
     dependencies:
       zod:

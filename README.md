@@ -69,7 +69,7 @@ flowchart LR
 | Week | Focus | Status |
 |---|---|---|
 | Week 1 | **W01-01 + CI** — Bootstrap TypeScript workspace with Compose stack, add synthetic event fixtures and contract test | ✅ Done |
-| Week 2 | **Storage & webhooks** — Add workspaces, memberships and repositories, store events, verify webhook signatures, deduplicate deliveries, normalize events in a worker | Planned |
+| Week 2 | **Storage & webhooks** — Add workspaces, memberships and repositories, store events, verify webhook signatures, deduplicate deliveries, normalize events in a worker | ✅ Done |
 | Week 3 | **Incidents & rules** — Add incident API, paginate incident timelines, add evidence view, match deploys by exact SHA, add time-window rules with provenance | Planned |
 | Week 4 | **Investigator & review** — Add mock investigator with bounded evidence, validate citations, add review decisions and permissions, record review history | Planned |
 | Week 5 | **Search & reliability** — Add incident search, add outbox with bounded retries, recover failed jobs | Planned |
@@ -90,6 +90,7 @@ pnpm typecheck
 pnpm test
 pnpm fixtures:validate   # check every synthetic event fixture
 pnpm dev          # web on :3000, API on :4000 (GET /health)
+pnpm worker       # normalization worker (separate terminal)
 ```
 
 The API authenticates with `Authorization: Bearer <token>`. Workspace roles are `viewer` (read), `maintainer` (also connect repositories) and `owner` (also manage members); a workspace always keeps at least one owner. Requests for a workspace you are not a member of get the same 404 as an unknown workspace.
@@ -103,18 +104,19 @@ The API authenticates with `Authorization: Bearer <token>`. Workspace roles are 
 | `POST …/events` (up to 500 replayed fixture events) | maintainer |
 | `POST …/repositories/:repoId/webhook-secret` (set or rotate; the secret is returned only here) | maintainer |
 | `POST /v1/webhooks/github/:repoId` | none — the `X-Hub-Signature-256` signature is the credential |
-| `GET …/repositories/:repoId/webhook-deliveries` (newest first, `limit`, `cursor`; no payloads) | viewer |
+| `GET …/repositories/:repoId/webhook-deliveries` (newest first, `limit`, `cursor`; processing status, no payloads) | viewer |
 | `POST …/members`, `PATCH/DELETE …/members/:userId` | owner |
 
 Stored events follow the contract in `packages/contracts` and are append-only. An event is identified by its ID and by its source object (source, kind and source ID), so sending it again returns `duplicate`, and reusing either with different content returns `conflict` and keeps the stored event. Over HTTP only replayed fixture events from connected repositories are accepted; GitHub events will arrive through signed webhooks. A repository that has events cannot be disconnected. `pnpm db:seed` stores the `checkout-outage` fixture in `ws_demo`.
 
-To receive GitHub webhooks for a connected repository, set its secret, then add a webhook in the GitHub repository with the returned path on your API's public URL, content type `application/json` and that secret. Each delivery's HMAC-SHA256 signature is checked against the exact request bytes before anything else is read; a missing or wrong signature, an unknown repository and a repository without a secret all get the same `401 invalid_signature`. A signed payload for a different repository is refused with `422 repository_mismatch`, and rotating the secret stops the old one at once. `ping` answers `200` and is not stored. Every other verified delivery is stored before the receiver answers — the exact signed bytes, their SHA-256, the event and action — keyed by repository and `X-GitHub-Delivery`, which GitHub keeps when it redelivers. A new delivery answers `202 accepted`; a redelivery of the same bytes answers `200 duplicate` and only raises its receive count, even when many copies arrive at once; the same delivery ID with a different event or payload answers `409 delivery_conflict` and the first one is kept. Stored deliveries never change apart from those counters, and a repository with deliveries cannot be disconnected. Turning deliveries into normalized events comes next.
+To receive GitHub webhooks for a connected repository, set its secret, then add a webhook in the GitHub repository with the returned path on your API's public URL, content type `application/json` and that secret. Each delivery's HMAC-SHA256 signature is checked against the exact request bytes before anything else is read; a missing or wrong signature, an unknown repository and a repository without a secret all get the same `401 invalid_signature`. A signed payload for a different repository is refused with `422 repository_mismatch`, and rotating the secret stops the old one at once. `ping` answers `200` and is not stored. Every other verified delivery is stored before the receiver answers — the exact signed bytes, their SHA-256, the event and action — keyed by repository and `X-GitHub-Delivery`, which GitHub keeps when it redelivers. A new delivery answers `202 accepted`; a redelivery of the same bytes answers `200 duplicate` and only raises its receive count, even when many copies arrive at once; the same delivery ID with a different event or payload answers `409 delivery_conflict` and the first one is kept. Stored deliveries never change apart from those counters and their processing status, and a repository with deliveries cannot be disconnected.
+
+The normalization worker (`pnpm worker`, or `pnpm --filter @signaltrail/api worker:once` to settle what is due and exit) turns stored deliveries into timeline events. The delivery table is its queue: a delivery waits as `pending` while the worker is down, and several workers can run at once because each claims a delivery with `FOR UPDATE SKIP LOCKED`. The event and the delivery's final status are written in one transaction. Merged pull requests (`pull_request` closed + merged), completed check runs and created deployment statuses become `pull_request.merged`, `check_run.completed` and `deployment.status` events; their IDs come from GitHub's object IDs (`evt_gh_check_<id>`, …) and their provenance names the delivery record. Each delivery ends as `normalized`, `duplicate` (another delivery already recorded the same object, so it still produces one event), `ignored` (another action or event type, with the reason) or `failed` (the payload does not fit the contract, with the reason). An attempt that throws stores nothing and is retried with backoff; after five attempts the delivery is marked `failed`. The delivery list shows each delivery's `processing` status, attempts, note and event ID.
 
 CI (`.github/workflows/ci.yml`) runs the same steps on every push to `main` and every pull request: a frozen-lockfile install, typecheck, tests, fixture validation and build, plus a job that starts the Compose stack and checks PostgreSQL and Redis respond.
 
 | Path | Purpose |
 |---|---|
 | `apps/web` | Next.js UI |
-| `apps/api` | Fastify API |
-| `apps/worker` | Background normalization worker (BullMQ) |
+| `apps/api` | Fastify API and the normalization worker (`src/worker.ts`); both use the same Prisma schema |
 | `packages/contracts` | Normalized event contract (Zod), stable timeline ordering and the synthetic `checkout-outage` fixture |

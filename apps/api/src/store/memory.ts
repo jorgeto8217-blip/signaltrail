@@ -4,7 +4,10 @@ import type { EventCursor } from "../events/canonical.js";
 import {
   compareMembers,
   repositoryKey,
+  DeliveryProcessingError,
+  settleDelivery,
   type DeleteRepositoryResult,
+  type DeliveryDecision,
   type DeliveryQuery,
   type DeliveryRecord,
   type EventQuery,
@@ -13,6 +16,7 @@ import {
   type MemberRecord,
   type MembershipRecord,
   type NewDelivery,
+  type PendingDelivery,
   type RecordDeliveryResult,
   type RemoveMemberResult,
   type RepositoryRecord,
@@ -32,6 +36,8 @@ export class MemoryStore implements Store {
   private readonly events = new Map<string, EventRecord & { fingerprint: string }>(); // "<ws>:<event id>"
   private readonly eventSources = new Map<string, string>(); // "<ws>:<source>:<kind>:<source id>" → event ID
   private readonly deliveries = new Map<string, DeliveryRecord>(); // "<ws>:<repo>:<delivery id>"
+  private readonly payloads = new Map<string, Buffer>(); // delivery record ID → payload
+  private readonly claimed = new Set<string>(); // delivery record IDs being processed
   private clock = 0;
 
   /** Test helper: a user plus one API token hash. */
@@ -226,16 +232,24 @@ export class MemoryStore implements Store {
     if (stored === undefined) {
       const { payload, ...rest } = input;
       const receivedAt = this.now();
-      const delivery = { ...rest, payloadBytes: payload.length, receivedAt, lastReceivedAt: receivedAt, receiveCount: 1 };
+      const delivery: DeliveryRecord = {
+        ...rest,
+        payloadBytes: payload.length,
+        receivedAt,
+        lastReceivedAt: receivedAt,
+        receiveCount: 1,
+        processing: { status: "pending", attempts: 0, processedAt: null, note: null, eventId: null, retryAfter: null },
+      };
       this.deliveries.set(key, delivery);
-      return { outcome: "created", delivery: { ...delivery } };
+      this.payloads.set(delivery.id, Buffer.from(payload));
+      return { outcome: "created", delivery: copyDelivery(delivery) };
     }
     if (stored.event !== input.event || stored.payloadSha256 !== input.payloadSha256) {
-      return { outcome: "conflict", delivery: { ...stored } };
+      return { outcome: "conflict", delivery: copyDelivery(stored) };
     }
     stored.receiveCount += 1;
     stored.lastReceivedAt = this.now();
-    return { outcome: "duplicate", delivery: { ...stored } };
+    return { outcome: "duplicate", delivery: copyDelivery(stored) };
   }
 
   async listDeliveries(workspaceId: string, repositoryId: string, query: DeliveryQuery) {
@@ -249,8 +263,74 @@ export class MemoryStore implements Store {
       )
       .sort((a, b) => -compareDeliveries(a, b))
       .slice(0, query.limit)
-      .map((d) => ({ ...d }));
+      .map(copyDelivery);
   }
+
+  async processNextDelivery(decide: (delivery: PendingDelivery) => DeliveryDecision, now: Date) {
+    const next = [...this.deliveries.values()]
+      .filter(
+        (d) =>
+          d.processing.status === "pending" &&
+          !this.claimed.has(d.id) &&
+          (d.processing.retryAfter === null || d.processing.retryAfter <= now),
+      )
+      .sort(compareDeliveries)[0];
+    if (next === undefined) return null;
+
+    this.claimed.add(next.id);
+    try {
+      const decision = decide({
+        id: next.id,
+        workspaceId: next.workspaceId,
+        repositoryId: next.repositoryId,
+        deliveryId: next.deliveryId,
+        event: next.event,
+        action: next.action,
+        payload: Buffer.from(this.payloads.get(next.id)!),
+        receivedAt: next.receivedAt,
+        attempts: next.processing.attempts,
+      });
+      const stored =
+        decision.outcome === "event"
+          ? await this.insertEvent({ event: decision.event, repositoryId: next.repositoryId, fingerprint: decision.fingerprint })
+          : null;
+      const settled = settleDelivery(decision, stored);
+      next.processing = {
+        ...settled,
+        attempts: next.processing.attempts + 1,
+        processedAt: now,
+        retryAfter: null,
+      };
+      return copyDelivery(next);
+    } catch (error) {
+      throw new DeliveryProcessingError(next.id, next.processing.attempts, error);
+    } finally {
+      this.claimed.delete(next.id);
+    }
+  }
+
+  async recordProcessingError(
+    recordId: string,
+    input: { note: string; retryAfter: Date; maxAttempts: number; now: Date },
+  ) {
+    const delivery = [...this.deliveries.values()].find((d) => d.id === recordId);
+    if (delivery === undefined || delivery.processing.status !== "pending") return null;
+    const attempts = delivery.processing.attempts + 1;
+    const giveUp = attempts >= input.maxAttempts;
+    delivery.processing = {
+      status: giveUp ? "failed" : "pending",
+      attempts,
+      processedAt: giveUp ? input.now : null,
+      note: giveUp ? `gave up after ${attempts} attempts: ${input.note}` : input.note,
+      eventId: null,
+      retryAfter: giveUp ? null : input.retryAfter,
+    };
+    return copyDelivery(delivery);
+  }
+}
+
+function copyDelivery(d: DeliveryRecord): DeliveryRecord {
+  return { ...d, processing: { ...d.processing } };
 }
 
 /** Ascending (receivedAt, id), ids compared bytewise. */

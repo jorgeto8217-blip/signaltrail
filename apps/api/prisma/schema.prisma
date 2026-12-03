@@ -135,7 +135,7 @@ model NormalizedEvent {
 /// receiver answers. GitHub reuses X-GitHub-Delivery when it redelivers, so
 /// (workspace, repository, deliveryId) is unique and a redelivery only bumps
 /// receiveCount / lastReceivedAt; a trigger keeps everything else immutable.
-/// `payload` holds the exact signed bytes.
+/// `payload` holds the exact signed bytes; the worker normalizes it later.
 model WebhookDelivery {
   id             String               @id
   workspaceId    String               @map("workspace_id")
@@ -148,10 +148,20 @@ model WebhookDelivery {
   receivedAt     DateTime             @default(now()) @map("received_at") @db.Timestamptz(3)
   lastReceivedAt DateTime             @default(now()) @map("last_received_at") @db.Timestamptz(3)
   receiveCount   Int                  @default(1) @map("receive_count")
+  /// pending → normalized | duplicate | ignored | failed (final). The worker
+  /// claims pending rows with FOR UPDATE SKIP LOCKED.
+  processingStatus   String    @default("pending") @map("processing_status")
+  processingAttempts Int       @default(0) @map("processing_attempts")
+  processedAt        DateTime? @map("processed_at") @db.Timestamptz(3)
+  processingNote     String?   @map("processing_note")
+  /// The event this delivery produced or duplicated (same workspace).
+  eventId            String?   @map("event_id")
+  retryAfter         DateTime? @map("retry_after") @db.Timestamptz(3)
   workspace      Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   repository     RepositoryConnection @relation(fields: [workspaceId, repositoryId], references: [workspaceId, id], onDelete: NoAction, onUpdate: NoAction)
 
   @@unique([workspaceId, repositoryId, deliveryId])
   @@index([workspaceId, repositoryId, receivedAt, id])
+  @@index([processingStatus, receivedAt, id])
   @@map("webhook_deliveries")
 }

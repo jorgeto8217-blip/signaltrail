@@ -4,13 +4,18 @@ import type { WorkspaceRole } from "../auth/roles.js";
 import {
   compareMembers,
   repositoryKey,
+  DeliveryProcessingError,
+  settleDelivery,
   type DeleteRepositoryResult,
+  type DeliveryDecision,
   type DeliveryQuery,
   type DeliveryRecord,
   type EventQuery,
   type EventRecord,
   type InsertEventResult,
   type NewDelivery,
+  type PendingDelivery,
+  type ProcessingStatus,
   type RecordDeliveryResult,
   type RemoveMemberResult,
   type RepositoryRecord,
@@ -84,10 +89,17 @@ interface DeliveryRow {
   received_at: Date;
   last_received_at: Date;
   receive_count: number;
+  processing_status: ProcessingStatus;
+  processing_attempts: number;
+  processed_at: Date | null;
+  processing_note: string | null;
+  event_id: string | null;
+  retry_after: Date | null;
 }
 
 const deliveryColumns = Prisma.sql`id, workspace_id, repository_id, delivery_id, event, action, payload_sha256,
-  octet_length(payload) AS payload_bytes, received_at, last_received_at, receive_count`;
+  octet_length(payload) AS payload_bytes, received_at, last_received_at, receive_count, processing_status,
+  processing_attempts, processed_at, processing_note, event_id, retry_after`;
 
 function toDeliveryRecord(row: DeliveryRow): DeliveryRecord {
   return {
@@ -102,6 +114,14 @@ function toDeliveryRecord(row: DeliveryRow): DeliveryRecord {
     receivedAt: row.received_at,
     lastReceivedAt: row.last_received_at,
     receiveCount: Number(row.receive_count),
+    processing: {
+      status: row.processing_status,
+      attempts: Number(row.processing_attempts),
+      processedAt: row.processed_at,
+      note: row.processing_note,
+      eventId: row.event_id,
+      retryAfter: row.retry_after,
+    },
   };
 }
 
@@ -285,31 +305,7 @@ export class PrismaStore implements Store {
   }
 
   async insertEvent(input: { event: NormalizedEvent; repositoryId: string; fingerprint: string }): Promise<InsertEventResult> {
-    const { event, repositoryId, fingerprint } = input;
-    // ON CONFLICT DO NOTHING covers both unique keys (ID and source object) and
-    // waits for a concurrent insert of the same event, so racing redeliveries
-    // store exactly one row.
-    const inserted = await this.db.$queryRaw<{ id: string }[]>`
-      INSERT INTO normalized_events (workspace_id, id, repository_id, source, source_id, kind, occurred_at,
-        repository_owner, repository_name, commit_sha, data, delivery_id, received_at, fixture, fingerprint)
-      VALUES (${event.workspaceId}, ${event.id}, ${repositoryId}, ${event.source}, ${event.sourceId}, ${event.kind},
-        ${new Date(event.occurredAt)}, ${event.repository.owner}, ${event.repository.name}, ${event.commitSha},
-        ${JSON.stringify(event.data)}::jsonb, ${event.provenance.deliveryId}, ${new Date(event.provenance.receivedAt)},
-        ${event.provenance.fixture ?? null}, ${fingerprint})
-      ON CONFLICT DO NOTHING
-      RETURNING id`;
-    if (inserted.length > 0) return { outcome: "created" };
-
-    const existing = await this.db.$queryRaw<{ id: string; fingerprint: string }[]>`
-      SELECT id, fingerprint FROM normalized_events
-      WHERE workspace_id = ${event.workspaceId}
-        AND (id = ${event.id} OR (source = ${event.source} AND kind = ${event.kind} AND source_id = ${event.sourceId}))
-      ORDER BY id`;
-    const [only] = existing;
-    if (existing.length === 1 && only !== undefined && only.id === event.id && only.fingerprint === fingerprint) {
-      return { outcome: "duplicate" };
-    }
-    return { outcome: "conflict", existingIds: existing.map((row) => row.id) };
+    return insertEventRow(this.db, input);
   }
 
   async listEvents(workspaceId: string, query: EventQuery): Promise<EventRecord[]> {
@@ -379,6 +375,98 @@ export class PrismaStore implements Store {
       LIMIT ${query.limit}`;
     return rows.map(toDeliveryRecord);
   }
+
+  async processNextDelivery(decide: (delivery: PendingDelivery) => DeliveryDecision, now: Date) {
+    const claim: { id?: string; attempts?: number } = {};
+    try {
+      return await this.db.$transaction(async (tx) => {
+        // The row lock is the claim: SKIP LOCKED lets several workers drain the
+        // table without taking the same delivery, and a crash releases it.
+        const claimed = await tx.$queryRaw<(PendingDelivery & { payload: Uint8Array })[]>`
+          SELECT id, workspace_id AS "workspaceId", repository_id AS "repositoryId", delivery_id AS "deliveryId",
+            event, action, payload, received_at AS "receivedAt", processing_attempts AS attempts
+          FROM webhook_deliveries
+          WHERE processing_status = 'pending' AND (retry_after IS NULL OR retry_after <= ${now})
+          ORDER BY received_at, id COLLATE "C"
+          LIMIT 1
+          FOR UPDATE SKIP LOCKED`;
+        const [row] = claimed;
+        if (row === undefined) return null;
+        claim.id = row.id;
+        claim.attempts = Number(row.attempts);
+
+        const decision = decide({ ...row, payload: Buffer.from(row.payload), attempts: Number(row.attempts) });
+        const stored =
+          decision.outcome === "event"
+            ? await insertEventRow(tx, { event: decision.event, repositoryId: row.repositoryId, fingerprint: decision.fingerprint })
+            : null;
+        const settled = settleDelivery(decision, stored);
+        const updated = await tx.$queryRaw<DeliveryRow[]>`
+          UPDATE webhook_deliveries
+          SET processing_status = ${settled.status}, processing_note = ${settled.note}, event_id = ${settled.eventId},
+              processing_attempts = processing_attempts + 1, processed_at = ${now}, retry_after = NULL
+          WHERE id = ${row.id}
+          RETURNING ${deliveryColumns}`;
+        return toDeliveryRecord(updated[0]!);
+      });
+    } catch (error) {
+      if (claim.id !== undefined) throw new DeliveryProcessingError(claim.id, claim.attempts ?? 0, error);
+      throw error;
+    }
+  }
+
+  async recordProcessingError(
+    recordId: string,
+    input: { note: string; retryAfter: Date; maxAttempts: number; now: Date },
+  ) {
+    // Only a pending delivery counts the attempt; one that settled meanwhile is left alone.
+    const rows = await this.db.$queryRaw<DeliveryRow[]>`
+      UPDATE webhook_deliveries
+      SET processing_attempts = processing_attempts + 1,
+          processing_status = CASE WHEN processing_attempts + 1 >= ${input.maxAttempts} THEN 'failed' ELSE 'pending' END,
+          processing_note = CASE WHEN processing_attempts + 1 >= ${input.maxAttempts}
+            THEN 'gave up after ' || (processing_attempts + 1) || ' attempts: ' || ${input.note}
+            ELSE ${input.note} END,
+          processed_at = CASE WHEN processing_attempts + 1 >= ${input.maxAttempts} THEN ${input.now}::timestamptz ELSE NULL END,
+          retry_after = CASE WHEN processing_attempts + 1 >= ${input.maxAttempts} THEN NULL ELSE ${input.retryAfter}::timestamptz END
+      WHERE id = ${recordId} AND processing_status = 'pending'
+      RETURNING ${deliveryColumns}`;
+    const [row] = rows;
+    return row === undefined ? null : toDeliveryRecord(row);
+  }
+}
+
+type Db = PrismaClient | Prisma.TransactionClient;
+
+async function insertEventRow(
+  db: Db,
+  input: { event: NormalizedEvent; repositoryId: string; fingerprint: string },
+): Promise<InsertEventResult> {
+  const { event, repositoryId, fingerprint } = input;
+  // ON CONFLICT DO NOTHING covers both unique keys (ID and source object) and
+  // waits for a concurrent insert of the same event, so racing redeliveries
+  // store exactly one row.
+  const inserted = await db.$queryRaw<{ id: string }[]>`
+    INSERT INTO normalized_events (workspace_id, id, repository_id, source, source_id, kind, occurred_at,
+      repository_owner, repository_name, commit_sha, data, delivery_id, received_at, fixture, fingerprint)
+    VALUES (${event.workspaceId}, ${event.id}, ${repositoryId}, ${event.source}, ${event.sourceId}, ${event.kind},
+      ${new Date(event.occurredAt)}, ${event.repository.owner}, ${event.repository.name}, ${event.commitSha},
+      ${JSON.stringify(event.data)}::jsonb, ${event.provenance.deliveryId}, ${new Date(event.provenance.receivedAt)},
+      ${event.provenance.fixture ?? null}, ${fingerprint})
+    ON CONFLICT DO NOTHING
+    RETURNING id`;
+  if (inserted.length > 0) return { outcome: "created" };
+
+  const existing = await db.$queryRaw<{ id: string; fingerprint: string }[]>`
+    SELECT id, fingerprint FROM normalized_events
+    WHERE workspace_id = ${event.workspaceId}
+      AND (id = ${event.id} OR (source = ${event.source} AND kind = ${event.kind} AND source_id = ${event.sourceId}))
+    ORDER BY id`;
+  const [only] = existing;
+  if (existing.length === 1 && only !== undefined && only.id === event.id && only.fingerprint === fingerprint) {
+    return { outcome: "duplicate" };
+  }
+  return { outcome: "conflict", existingIds: existing.map((row) => row.id) };
 }
 
 async function lockWorkspace(tx: Prisma.TransactionClient, workspaceId: string): Promise<void> {

@@ -66,6 +66,7 @@ describe("webhook delivery records", () => {
           receivedAt: expect.any(String),
           lastReceivedAt: expect.any(String),
           receiveCount: 1,
+          processing: { status: "pending", attempts: 0, processedAt: null, note: null, eventId: null, retryAfter: null },
         },
       ],
       nextCursor: null,
