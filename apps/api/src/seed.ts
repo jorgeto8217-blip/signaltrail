@@ -3,7 +3,8 @@
  * token for each demo user (earlier seed tokens are revoked). Safe to re-run:
  * records are upserted. All names and emails are fictional. The synthetic
  * `checkout-outage` fixture is stored in `ws_demo`; events already stored are
- * reported as duplicates.
+ * reported as duplicates. `repo_demo_checkout` gets a fresh webhook secret on
+ * every run, printed with the tokens.
  */
 import { readFile } from "node:fs/promises";
 import { PrismaClient, type WorkspaceRole } from "@prisma/client";
@@ -11,6 +12,8 @@ import { validateFixture } from "@signaltrail/contracts";
 import { generateToken, hashToken } from "./auth/tokens.js";
 import { canonicalEvent, eventFingerprint } from "./events/canonical.js";
 import { newId } from "./ids.js";
+import { generateWebhookSecret } from "./webhooks/signature.js";
+import { webhookPath } from "./routes/webhooks.js";
 import { PrismaStore } from "./store/prisma.js";
 import { repositoryKey } from "./store/types.js";
 
@@ -105,6 +108,11 @@ async function main() {
     `checkout-outage events in ws_demo: ${outcomes.created} created, ${outcomes.duplicate} already stored, ${outcomes.conflict} conflicting`,
   );
   if (outcomes.conflict > 0) process.exitCode = 1;
+
+  const webhookSecret = generateWebhookSecret();
+  await store.setWebhookSecret("ws_demo", "repo_demo_checkout", webhookSecret);
+  console.log(`Webhook for acme-demo/checkout-service (local use only; re-running the seed rotates it):`);
+  console.log(`  POST ${webhookPath("repo_demo_checkout")}  secret ${webhookSecret}`);
   console.log("API tokens (local use only; re-running the seed revokes them):");
   for (const { email, token } of issued) console.log(`  ${email.padEnd(32)} ${token}`);
 }

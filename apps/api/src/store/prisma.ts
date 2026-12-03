@@ -21,6 +21,7 @@ const repositorySelect = {
   name: true,
   createdById: true,
   createdAt: true,
+  webhookSecretSetAt: true,
 } as const;
 
 interface EventRow {
@@ -198,7 +199,7 @@ export class PrismaStore implements Store {
     });
   }
 
-  async createRepository(input: Omit<RepositoryRecord, "createdAt">) {
+  async createRepository(input: Omit<RepositoryRecord, "createdAt" | "webhookSecretSetAt">) {
     try {
       return await this.db.repositoryConnection.create({
         data: { ...input, fullNameKey: repositoryKey(input.owner, input.name) },
@@ -208,6 +209,24 @@ export class PrismaStore implements Store {
       if (isUniqueViolation(error)) return null;
       throw error;
     }
+  }
+
+  async setWebhookSecret(workspaceId: string, repositoryId: string, secret: string) {
+    const { count } = await this.db.repositoryConnection.updateMany({
+      where: { workspaceId, id: repositoryId },
+      data: { webhookSecret: secret, webhookSecretSetAt: new Date() },
+    });
+    return count > 0 ? this.findRepository(workspaceId, repositoryId) : null;
+  }
+
+  async findWebhookTarget(repositoryId: string) {
+    const row = await this.db.repositoryConnection.findUnique({
+      where: { id: repositoryId },
+      select: { ...repositorySelect, webhookSecret: true },
+    });
+    if (row === null) return null;
+    const { webhookSecret, ...repository } = row;
+    return { repository, secret: webhookSecret };
   }
 
   async findRepositoryByName(workspaceId: string, owner: string, name: string) {

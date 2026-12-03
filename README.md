@@ -85,7 +85,7 @@ pnpm install
 pnpm deps:up      # PostgreSQL 16 and Redis 7 on 127.0.0.1
 set -a; . ./.env; set +a   # export DATABASE_URL for Prisma
 pnpm db:deploy    # apply database migrations
-pnpm db:seed      # two synthetic workspaces; prints an API token per demo user
+pnpm db:seed      # two synthetic workspaces; prints an API token per demo user and a demo webhook secret
 pnpm typecheck
 pnpm test
 pnpm fixtures:validate   # check every synthetic event fixture
@@ -101,9 +101,13 @@ The API authenticates with `Authorization: Bearer <token>`. Workspace roles are 
 | `GET …/events[/:eventId]` (timeline order; `limit`, `cursor`, `kind`, `commitSha`, `repositoryId`) | viewer |
 | `POST …/repositories`, `DELETE …/repositories/:repoId` | maintainer |
 | `POST …/events` (up to 500 replayed fixture events) | maintainer |
+| `POST …/repositories/:repoId/webhook-secret` (set or rotate; the secret is returned only here) | maintainer |
+| `POST /v1/webhooks/github/:repoId` | none — the `X-Hub-Signature-256` signature is the credential |
 | `POST …/members`, `PATCH/DELETE …/members/:userId` | owner |
 
 Stored events follow the contract in `packages/contracts` and are append-only. An event is identified by its ID and by its source object (source, kind and source ID), so sending it again returns `duplicate`, and reusing either with different content returns `conflict` and keeps the stored event. Over HTTP only replayed fixture events from connected repositories are accepted; GitHub events will arrive through signed webhooks. A repository that has events cannot be disconnected. `pnpm db:seed` stores the `checkout-outage` fixture in `ws_demo`.
+
+To receive GitHub webhooks for a connected repository, set its secret, then add a webhook in the GitHub repository with the returned path on your API's public URL, content type `application/json` and that secret. Each delivery's HMAC-SHA256 signature is checked against the exact request bytes before anything else is read; a missing or wrong signature, an unknown repository and a repository without a secret all get the same `401 invalid_signature`. A signed payload for a different repository is refused with `422 repository_mismatch`, and rotating the secret stops the old one at once. `ping` answers `200`; other events answer `202`. Verified deliveries are not stored yet — durable delivery records come next.
 
 CI (`.github/workflows/ci.yml`) runs the same steps on every push to `main` and every pull request: a frozen-lockfile install, typecheck, tests, fixture validation and build, plus a job that starts the Compose stack and checks PostgreSQL and Redis respond.
 

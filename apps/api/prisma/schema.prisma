@@ -81,6 +81,9 @@ model RepositoryConnection {
   fullNameKey String    @map("full_name_key")
   createdById String    @map("created_by_id")
   createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  /// HMAC key GitHub signs deliveries with. Never returned after it is set.
+  webhookSecret      String?   @map("webhook_secret")
+  webhookSecretSetAt DateTime? @map("webhook_secret_set_at") @db.Timestamptz(3)
   workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   createdBy   User      @relation(fields: [createdById], references: [id])
   events      NormalizedEvent[]

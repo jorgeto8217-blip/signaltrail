@@ -54,3 +54,19 @@ export const invalidEvents = (issues: unknown) =>
   new HttpError(422, "invalid_events", "Some events cannot be stored in this workspace.", { issues });
 
 export const invalidCursor = () => new HttpError(400, "invalid_cursor", "The cursor is not valid.");
+
+/**
+ * Unknown repository, webhooks not configured, missing or wrong signature: all
+ * get this one answer, so the receiver reveals nothing to an unsigned caller.
+ */
+export const invalidSignature = () =>
+  new HttpError(401, "invalid_signature", "The webhook signature is missing or does not match.");
+
+export const invalidWebhook = (message: string) => new HttpError(400, "invalid_webhook", message);
+
+export const repositoryMismatch = () =>
+  new HttpError(
+    422,
+    "repository_mismatch",
+    "The payload is for a different repository than the one this webhook URL belongs to.",
+  );

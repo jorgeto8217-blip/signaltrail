@@ -33,6 +33,14 @@ export interface RepositoryRecord {
   name: string;
   createdById: string;
   createdAt: Date;
+  /** When the current webhook secret was set; null while webhooks are not configured. */
+  webhookSecretSetAt: Date | null;
+}
+
+/** What the webhook receiver needs to authenticate a delivery for a repository connection. */
+export interface WebhookTarget {
+  repository: RepositoryRecord;
+  secret: string | null;
 }
 
 /** A stored event: the canonical contract event plus where SignalTrail filed it. */
@@ -90,7 +98,15 @@ export interface Store {
   listRepositories(workspaceId: string): Promise<RepositoryRecord[]>;
   findRepository(workspaceId: string, repositoryId: string): Promise<RepositoryRecord | null>;
   /** Returns null when the workspace already has this owner/name (case-insensitive). */
-  createRepository(input: Omit<RepositoryRecord, "createdAt">): Promise<RepositoryRecord | null>;
+  createRepository(input: Omit<RepositoryRecord, "createdAt" | "webhookSecretSetAt">): Promise<RepositoryRecord | null>;
+  /** Replaces the repository's webhook secret; null when the repository is not in this workspace. */
+  setWebhookSecret(workspaceId: string, repositoryId: string, secret: string): Promise<RepositoryRecord | null>;
+  /**
+   * Looks a connection up by ID alone, for the unauthenticated webhook
+   * receiver; the caller must verify the delivery signature before trusting
+   * anything else in the request.
+   */
+  findWebhookTarget(repositoryId: string): Promise<WebhookTarget | null>;
   findRepositoryByName(workspaceId: string, owner: string, name: string): Promise<RepositoryRecord | null>;
   /** Refuses to delete a repository that still has events. */
   deleteRepository(workspaceId: string, repositoryId: string): Promise<DeleteRepositoryResult>;

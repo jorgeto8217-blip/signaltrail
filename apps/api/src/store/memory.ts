@@ -24,7 +24,7 @@ export class MemoryStore implements Store {
   private readonly tokens = new Map<string, string>(); // token hash → user ID
   private readonly workspaces = new Map<string, WorkspaceRecord>();
   private readonly memberships = new Map<string, MembershipRecord>(); // "<ws>:<user>"
-  private readonly repositories = new Map<string, RepositoryRecord & { key: string }>();
+  private readonly repositories = new Map<string, RepositoryRecord & { key: string; secret: string | null }>();
   private readonly events = new Map<string, EventRecord & { fingerprint: string }>(); // "<ws>:<event id>"
   private readonly eventSources = new Map<string, string>(); // "<ws>:<source>:<kind>:<source id>" → event ID
   private clock = 0;
@@ -133,12 +133,25 @@ export class MemoryStore implements Store {
     return repository === undefined || repository.workspaceId !== workspaceId ? null : strip(repository);
   }
 
-  async createRepository(input: Omit<RepositoryRecord, "createdAt">) {
+  async createRepository(input: Omit<RepositoryRecord, "createdAt" | "webhookSecretSetAt">) {
     const key = repositoryKey(input.owner, input.name);
     for (const r of this.repositories.values()) if (r.workspaceId === input.workspaceId && r.key === key) return null;
-    const repository = { ...input, key, createdAt: this.now() };
+    const repository = { ...input, key, secret: null, webhookSecretSetAt: null, createdAt: this.now() };
     this.repositories.set(repository.id, repository);
     return strip(repository);
+  }
+
+  async setWebhookSecret(workspaceId: string, repositoryId: string, secret: string) {
+    const repository = this.repositories.get(repositoryId);
+    if (repository === undefined || repository.workspaceId !== workspaceId) return null;
+    repository.secret = secret;
+    repository.webhookSecretSetAt = this.now();
+    return strip(repository);
+  }
+
+  async findWebhookTarget(repositoryId: string) {
+    const repository = this.repositories.get(repositoryId);
+    return repository === undefined ? null : { repository: strip(repository), secret: repository.secret };
   }
 
   async findRepositoryByName(workspaceId: string, owner: string, name: string) {
@@ -208,6 +221,10 @@ function compareToCursor(event: NormalizedEvent, cursor: EventCursor): number {
   return compareEvents(event, { ...event, ...cursor } as NormalizedEvent);
 }
 
-function strip({ key: _key, ...repository }: RepositoryRecord & { key: string }): RepositoryRecord {
+function strip({
+  key: _key,
+  secret: _secret,
+  ...repository
+}: RepositoryRecord & { key: string; secret: string | null }): RepositoryRecord {
   return { ...repository };
 }
