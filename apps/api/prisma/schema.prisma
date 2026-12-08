@@ -28,6 +28,7 @@ model User {
   memberships Membership[]
   apiTokens   ApiToken[]
   connectedRepositories RepositoryConnection[]
+  createdIncidents      Incident[]
 
   @@map("users")
 }
@@ -54,6 +55,7 @@ model Workspace {
   repositories RepositoryConnection[]
   events       NormalizedEvent[]
   deliveries   WebhookDelivery[]
+  incidents    Incident[]
 
   @@map("workspaces")
 }
@@ -89,6 +91,7 @@ model RepositoryConnection {
   createdBy   User      @relation(fields: [createdById], references: [id])
   events      NormalizedEvent[]
   deliveries  WebhookDelivery[]
+  incidents   IncidentRepository[]
 
   @@unique([workspaceId, fullNameKey])
   @@unique([workspaceId, id])
@@ -164,4 +167,47 @@ model WebhookDelivery {
   @@index([workspaceId, repositoryId, receivedAt, id])
   @@index([processingStatus, receivedAt, id])
   @@map("webhook_deliveries")
+}
+
+/// An incident under investigation. Its candidate evidence is the events of its
+/// repositories (incident_repositories) from `lookbackMinutes` before
+/// `startedAt` until `resolvedAt`. status: open → mitigated | resolved,
+/// mitigated → open | resolved, resolved → open; CHECKs tie the timestamps to
+/// the status. Writers send the `version` they read (optimistic concurrency).
+model Incident {
+  id              String               @id
+  workspaceId     String               @map("workspace_id")
+  title           String
+  summary         String?
+  severity        String
+  status          String               @default("open")
+  startedAt       DateTime             @map("started_at") @db.Timestamptz(3)
+  mitigatedAt     DateTime?            @map("mitigated_at") @db.Timestamptz(3)
+  resolvedAt      DateTime?            @map("resolved_at") @db.Timestamptz(3)
+  lookbackMinutes Int                  @map("lookback_minutes")
+  createdById     String               @map("created_by_id")
+  createdAt       DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime             @default(now()) @map("updated_at") @db.Timestamptz(3)
+  version         Int                  @default(1)
+  workspace       Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  createdBy       User                 @relation(fields: [createdById], references: [id])
+  repositories    IncidentRepository[]
+
+  @@unique([workspaceId, id])
+  @@index([workspaceId, startedAt, id])
+  @@map("incidents")
+}
+
+/// The repositories an incident covers. Both sides are in the same workspace
+/// (composite keys); a connection linked to an incident cannot be deleted.
+model IncidentRepository {
+  workspaceId  String               @map("workspace_id")
+  incidentId   String               @map("incident_id")
+  repositoryId String               @map("repository_id")
+  incident     Incident             @relation(fields: [workspaceId, incidentId], references: [workspaceId, id], onDelete: Cascade)
+  repository   RepositoryConnection @relation(fields: [workspaceId, repositoryId], references: [workspaceId, id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@id([workspaceId, incidentId, repositoryId])
+  @@index([workspaceId, repositoryId])
+  @@map("incident_repositories")
 }

@@ -1,6 +1,7 @@
 import { compareEvents, type NormalizedEvent } from "@signaltrail/contracts";
 import type { WorkspaceRole } from "../auth/roles.js";
 import type { EventCursor } from "../events/canonical.js";
+import { applyIncidentChanges, normalizeRepositoryIds, type IncidentChanges } from "../incidents/lifecycle.js";
 import {
   compareMembers,
   repositoryKey,
@@ -11,17 +12,22 @@ import {
   type DeliveryQuery,
   type DeliveryRecord,
   type EventQuery,
+  type CreateIncidentResult,
   type EventRecord,
+  type IncidentQuery,
+  type IncidentRecord,
   type InsertEventResult,
   type MemberRecord,
   type MembershipRecord,
   type NewDelivery,
+  type NewIncident,
   type PendingDelivery,
   type RecordDeliveryResult,
   type RemoveMemberResult,
   type RepositoryRecord,
   type RoleChangeResult,
   type Store,
+  type UpdateIncidentResult,
   type UserRecord,
   type WorkspaceRecord,
 } from "./types.js";
@@ -38,6 +44,7 @@ export class MemoryStore implements Store {
   private readonly deliveries = new Map<string, DeliveryRecord>(); // "<ws>:<repo>:<delivery id>"
   private readonly payloads = new Map<string, Buffer>(); // delivery record ID → payload
   private readonly claimed = new Set<string>(); // delivery record IDs being processed
+  private readonly incidents = new Map<string, IncidentRecord>(); // "<ws>:<incident id>"
   private clock = 0;
 
   /** Test helper: a user plus one API token hash. */
@@ -182,8 +189,77 @@ export class MemoryStore implements Store {
     for (const d of this.deliveries.values()) {
       if (d.workspaceId === workspaceId && d.repositoryId === repositoryId) return "has_events";
     }
+    for (const i of this.incidents.values()) {
+      if (i.workspaceId === workspaceId && i.repositoryIds.includes(repositoryId)) return "has_events";
+    }
     this.repositories.delete(repositoryId);
     return "deleted";
+  }
+
+  private connected(workspaceId: string, repositoryIds: readonly string[]): boolean {
+    return repositoryIds.every((id) => this.repositories.get(id)?.workspaceId === workspaceId);
+  }
+
+  async createIncident(input: NewIncident): Promise<CreateIncidentResult> {
+    const repositoryIds = normalizeRepositoryIds(input.repositoryIds);
+    if (!this.connected(input.workspaceId, repositoryIds)) return { outcome: "unknown_repository" };
+    const now = this.now();
+    const incident: IncidentRecord = {
+      ...structuredClone(input),
+      repositoryIds,
+      status: "open",
+      mitigatedAt: null,
+      resolvedAt: null,
+      createdAt: now,
+      updatedAt: now,
+      version: 1,
+    };
+    this.incidents.set(`${input.workspaceId}:${input.id}`, incident);
+    return { outcome: "created", incident: structuredClone(incident) };
+  }
+
+  async findIncident(workspaceId: string, incidentId: string) {
+    const incident = this.incidents.get(`${workspaceId}:${incidentId}`);
+    return incident === undefined ? null : structuredClone(incident);
+  }
+
+  async listIncidents(workspaceId: string, query: IncidentQuery) {
+    const { before } = query;
+    return [...this.incidents.values()]
+      .filter(
+        (i) =>
+          i.workspaceId === workspaceId &&
+          (query.status === undefined || i.status === query.status) &&
+          (query.severity === undefined || i.severity === query.severity) &&
+          (query.repositoryId === undefined || i.repositoryIds.includes(query.repositoryId)) &&
+          (before === undefined || newestFirst(i, before) > 0),
+      )
+      .sort((a, b) => newestFirst(a, { startedAt: b.startedAt.toISOString(), id: b.id }))
+      .slice(0, query.limit)
+      .map((i) => structuredClone(i));
+  }
+
+  async updateIncident(
+    workspaceId: string,
+    incidentId: string,
+    input: { expectedVersion: number; changes: IncidentChanges; now: Date },
+  ): Promise<UpdateIncidentResult> {
+    const key = `${workspaceId}:${incidentId}`;
+    const current = this.incidents.get(key);
+    if (current === undefined) return { outcome: "not_found" };
+    if (current.version !== input.expectedVersion) return { outcome: "stale", incident: structuredClone(current) };
+    const result = applyIncidentChanges(current, input.changes, input.now);
+    if (result.outcome === "invalid_transition") return { ...result, incident: structuredClone(current) };
+    if (result.outcome === "unchanged") return { outcome: "unchanged", incident: structuredClone(current) };
+    if (!this.connected(workspaceId, result.state.repositoryIds)) return { outcome: "unknown_repository" };
+    const updated: IncidentRecord = {
+      ...current,
+      ...result.state,
+      updatedAt: this.now(),
+      version: current.version + 1,
+    };
+    this.incidents.set(key, updated);
+    return { outcome: "updated", incident: structuredClone(updated) };
   }
 
   async insertEvent(input: { event: NormalizedEvent; repositoryId: string; fingerprint: string }): Promise<InsertEventResult> {
@@ -352,4 +428,12 @@ function strip({
   ...repository
 }: RepositoryRecord & { key: string; secret: string | null }): RepositoryRecord {
   return { ...repository };
+}
+
+/** Negative when `a` comes before the cursor position in newest-first order. */
+function newestFirst(a: IncidentRecord, b: { startedAt: string; id: string }): number {
+  const at = a.startedAt.getTime();
+  const bt = Date.parse(b.startedAt);
+  if (at !== bt) return bt - at;
+  return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
 }
