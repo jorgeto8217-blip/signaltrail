@@ -107,6 +107,7 @@ The API authenticates with `Authorization: Bearer <token>`. Workspace roles are 
 | `GET …/repositories/:repoId/webhook-deliveries` (newest first, `limit`, `cursor`; processing status, no payloads) | viewer |
 | `GET …/incidents[/:incidentId]` (newest start first; `limit`, `cursor`, `status`, `severity`, `repositoryId`) | viewer |
 | `GET …/incidents/:incidentId/timeline` (events from the covered repositories inside the evidence window, timeline order; `limit`, `cursor`, `kind`, `repositoryId`) | viewer |
+| `GET …/incidents/:incidentId/correlations` (exact-SHA rule: each deployment in the evidence window with the merged PRs, check runs and other deployments of the same repository and commit, the event IDs it cites, a plain-language explanation and a count of same-commit events outside the window; never a claim of cause) | viewer |
 | `POST …/incidents`, `PATCH …/incidents/:incidentId` (body carries the `version` you read) | maintainer |
 | `POST …/members`, `PATCH/DELETE …/members/:userId` | owner |
 

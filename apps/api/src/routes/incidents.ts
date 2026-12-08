@@ -21,6 +21,14 @@ import {
   allowedStatuses,
   evidenceWindow,
 } from "../incidents/lifecycle.js";
+import {
+  CORRELATION_CAVEAT,
+  EXACT_SHA_RULE,
+  commitKey,
+  correlateByExactSha,
+  deploymentCommits,
+  type SameCommitEvents,
+} from "../rules/exact-sha.js";
 import type { IncidentCursor, IncidentRecord, Store } from "../store/types.js";
 import { eventView } from "./events.js";
 import { parseBody } from "./validation.js";
@@ -79,6 +87,11 @@ const TimelineQuery = z
     repositoryId: repositoryId.optional(),
   })
   .strict();
+
+/** Deployment statuses read from one evidence window; more are reported as `truncated`. */
+export const MAX_CORRELATED_DEPLOYMENT_STATUSES = 500;
+/** Same-commit events read per (repository, commit); more are reported per correlation. */
+export const MAX_SAME_COMMIT_EVENTS = 200;
 
 type WsParams = { workspaceId: string };
 type IncidentParams = WsParams & { incidentId: string };
@@ -229,6 +242,60 @@ export function registerIncidentRoutes(app: FastifyInstance, store: Store): void
       return {
         data: items.map(eventView),
         nextCursor: page.length > limit && last !== undefined ? encodeCursor(last.event) : null,
+        incident: {
+          id: incident.id,
+          version: incident.version,
+          repositoryIds: incident.repositoryIds,
+          evidenceWindow: { from: window.from.toISOString(), to: window.to?.toISOString() ?? null },
+        },
+      };
+    },
+  );
+
+  // Rule-based correlations for the incident's evidence, recomputed from the
+  // stored events on every request (the window and events may change). Each
+  // correlation names the rule and version that produced it and the event IDs
+  // it was derived from; none of them claims a cause.
+  app.get<{ Params: IncidentParams }>(
+    "/v1/workspaces/:workspaceId/incidents/:incidentId/correlations",
+    async (request) => {
+      const { workspaceId, incidentId } = request.params;
+      await requireMembership(request, store, workspaceId, "viewer");
+      const incident = looksLikeId("inc", incidentId) ? await store.findIncident(workspaceId, incidentId) : null;
+      if (incident === null) throw incidentNotFound();
+      if (Object.keys((request.query as object | undefined) ?? {}).length > 0) {
+        throw invalidRequest([{ path: "", message: "this endpoint takes no query parameters" }]);
+      }
+
+      const window = evidenceWindow(incident);
+      const statuses = await store.listEvents(workspaceId, {
+        repositoryIds: incident.repositoryIds,
+        kind: "deployment.status",
+        occurredFrom: window.from,
+        ...(window.to === null ? {} : { occurredTo: window.to }),
+        limit: MAX_CORRELATED_DEPLOYMENT_STATUSES + 1,
+      });
+      const truncated = statuses.length > MAX_CORRELATED_DEPLOYMENT_STATUSES;
+      const deploymentStatuses = statuses.slice(0, MAX_CORRELATED_DEPLOYMENT_STATUSES);
+
+      const sameCommit = new Map<string, SameCommitEvents>();
+      for (const { repositoryId, commitSha } of deploymentCommits(deploymentStatuses)) {
+        const events = await store.listEvents(workspaceId, {
+          repositoryIds: [repositoryId],
+          commitSha,
+          limit: MAX_SAME_COMMIT_EVENTS + 1,
+        });
+        sameCommit.set(commitKey(repositoryId, commitSha), {
+          events: events.slice(0, MAX_SAME_COMMIT_EVENTS),
+          truncated: events.length > MAX_SAME_COMMIT_EVENTS,
+        });
+      }
+
+      return {
+        data: correlateByExactSha({ deploymentStatuses, sameCommit, window }),
+        rules: [EXACT_SHA_RULE],
+        caveat: CORRELATION_CAVEAT,
+        truncated,
         incident: {
           id: incident.id,
           version: incident.version,
