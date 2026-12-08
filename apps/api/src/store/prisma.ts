@@ -464,6 +464,12 @@ export class PrismaStore implements Store {
     if (query.kind !== undefined) filters.push(Prisma.sql`kind = ${query.kind}`);
     if (query.commitSha !== undefined) filters.push(Prisma.sql`commit_sha = ${query.commitSha}`);
     if (query.repositoryId !== undefined) filters.push(Prisma.sql`repository_id = ${query.repositoryId}`);
+    if (query.repositoryIds !== undefined) {
+      if (query.repositoryIds.length === 0) return [];
+      filters.push(Prisma.sql`repository_id IN (${Prisma.join(query.repositoryIds)})`);
+    }
+    if (query.occurredFrom !== undefined) filters.push(Prisma.sql`occurred_at >= ${query.occurredFrom}`);
+    if (query.occurredTo !== undefined) filters.push(Prisma.sql`occurred_at <= ${query.occurredTo}`);
     const { after } = query;
     if (after !== undefined) {
       filters.push(

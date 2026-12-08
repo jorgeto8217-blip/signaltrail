@@ -68,6 +68,12 @@ export interface EventQuery {
   kind?: EventKind;
   commitSha?: string;
   repositoryId?: string;
+  /** Only events from one of these repositories; an empty list matches nothing. */
+  repositoryIds?: readonly string[];
+  /** Only events that occurred at or after this moment. */
+  occurredFrom?: Date;
+  /** Only events that occurred at or before this moment. */
+  occurredTo?: Date;
 }
 
 /** A stored webhook delivery, without its payload bytes. */

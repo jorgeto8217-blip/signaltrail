@@ -29,7 +29,7 @@ const ListEventsQuery = z
 type WsParams = { workspaceId: string };
 type EventParams = WsParams & { eventId: string };
 
-const eventView = (r: EventRecord) => ({ ...r.event, repositoryId: r.repositoryId, recordedAt: r.recordedAt.toISOString() });
+export const eventView = (r: EventRecord) => ({ ...r.event, repositoryId: r.repositoryId, recordedAt: r.recordedAt.toISOString() });
 
 interface Issue {
   path: string;

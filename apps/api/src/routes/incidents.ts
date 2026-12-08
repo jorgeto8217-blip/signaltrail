@@ -1,4 +1,5 @@
 import type { FastifyInstance } from "fastify";
+import { EVENT_KINDS } from "@signaltrail/contracts";
 import { z } from "zod";
 import { requireMembership } from "../auth/guard.js";
 import {
@@ -9,6 +10,7 @@ import {
   invalidTransition,
   staleVersion,
 } from "../errors.js";
+import { decodeCursor, encodeCursor } from "../events/canonical.js";
 import { looksLikeId, newId } from "../ids.js";
 import {
   DEFAULT_LOOKBACK_MINUTES,
@@ -20,6 +22,7 @@ import {
   evidenceWindow,
 } from "../incidents/lifecycle.js";
 import type { IncidentCursor, IncidentRecord, Store } from "../store/types.js";
+import { eventView } from "./events.js";
 import { parseBody } from "./validation.js";
 
 /** How far in the future a start time may be, to allow for clock skew between machines. */
@@ -64,6 +67,15 @@ const ListIncidentsQuery = z
     cursor: z.string().min(1).max(512).optional(),
     status: z.enum(INCIDENT_STATUSES).optional(),
     severity: z.enum(INCIDENT_SEVERITIES).optional(),
+    repositoryId: repositoryId.optional(),
+  })
+  .strict();
+
+const TimelineQuery = z
+  .object({
+    limit: z.coerce.number().int().min(1).max(200).default(50),
+    cursor: z.string().min(1).max(512).optional(),
+    kind: z.enum(EVENT_KINDS).optional(),
     repositoryId: repositoryId.optional(),
   })
   .strict();
@@ -179,6 +191,53 @@ export function registerIncidentRoutes(app: FastifyInstance, store: Store): void
     if (incident === null) throw incidentNotFound();
     return { data: incidentView(incident) };
   });
+
+  // The incident's evidence: events from the repositories it covers inside its
+  // evidence window, in timeline order, one page at a time. The window is read
+  // per request, so pages fetched after a change to the incident follow the
+  // new window; `incident.version` tells the client when that happened.
+  app.get<{ Params: IncidentParams }>(
+    "/v1/workspaces/:workspaceId/incidents/:incidentId/timeline",
+    async (request) => {
+      const { workspaceId, incidentId } = request.params;
+      await requireMembership(request, store, workspaceId, "viewer");
+      const incident = looksLikeId("inc", incidentId) ? await store.findIncident(workspaceId, incidentId) : null;
+      if (incident === null) throw incidentNotFound();
+
+      const parsed = TimelineQuery.safeParse(request.query ?? {});
+      if (!parsed.success) {
+        throw invalidRequest(parsed.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })));
+      }
+      const { cursor, limit, kind, repositoryId: onlyRepository } = parsed.data;
+      if (onlyRepository !== undefined && !incident.repositoryIds.includes(onlyRepository)) {
+        throw invalidRequest([{ path: "repositoryId", message: "is not covered by this incident" }]);
+      }
+      const after = cursor === undefined ? undefined : decodeCursor(cursor);
+      if (after === null) throw invalidCursor();
+
+      const window = evidenceWindow(incident);
+      const page = await store.listEvents(workspaceId, {
+        repositoryIds: onlyRepository === undefined ? incident.repositoryIds : [onlyRepository],
+        occurredFrom: window.from,
+        ...(window.to === null ? {} : { occurredTo: window.to }),
+        ...(kind === undefined ? {} : { kind }),
+        ...(after === undefined ? {} : { after }),
+        limit: limit + 1,
+      });
+      const items = page.slice(0, limit);
+      const last = items.at(-1);
+      return {
+        data: items.map(eventView),
+        nextCursor: page.length > limit && last !== undefined ? encodeCursor(last.event) : null,
+        incident: {
+          id: incident.id,
+          version: incident.version,
+          repositoryIds: incident.repositoryIds,
+          evidenceWindow: { from: window.from.toISOString(), to: window.to?.toISOString() ?? null },
+        },
+      };
+    },
+  );
 
   // Partial update with optimistic concurrency: the body carries the version
   // the client read. A request that changes nothing returns `changed: false`

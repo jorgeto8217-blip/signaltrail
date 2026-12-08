@@ -290,6 +290,9 @@ export class MemoryStore implements Store {
           (query.kind === undefined || event.kind === query.kind) &&
           (query.commitSha === undefined || event.commitSha === query.commitSha) &&
           (query.repositoryId === undefined || repositoryId === query.repositoryId) &&
+          (query.repositoryIds === undefined || query.repositoryIds.includes(repositoryId)) &&
+          (query.occurredFrom === undefined || Date.parse(event.occurredAt) >= query.occurredFrom.getTime()) &&
+          (query.occurredTo === undefined || Date.parse(event.occurredAt) <= query.occurredTo.getTime()) &&
           (after === undefined || compareToCursor(event, after) > 0),
       )
       .sort((a, b) => compareEvents(a.event, b.event))

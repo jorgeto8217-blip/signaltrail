@@ -106,6 +106,7 @@ The API authenticates with `Authorization: Bearer <token>`. Workspace roles are 
 | `POST /v1/webhooks/github/:repoId` | none — the `X-Hub-Signature-256` signature is the credential |
 | `GET …/repositories/:repoId/webhook-deliveries` (newest first, `limit`, `cursor`; processing status, no payloads) | viewer |
 | `GET …/incidents[/:incidentId]` (newest start first; `limit`, `cursor`, `status`, `severity`, `repositoryId`) | viewer |
+| `GET …/incidents/:incidentId/timeline` (events from the covered repositories inside the evidence window, timeline order; `limit`, `cursor`, `kind`, `repositoryId`) | viewer |
 | `POST …/incidents`, `PATCH …/incidents/:incidentId` (body carries the `version` you read) | maintainer |
 | `POST …/members`, `PATCH/DELETE …/members/:userId` | owner |
 
