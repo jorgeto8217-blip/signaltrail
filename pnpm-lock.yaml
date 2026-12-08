@@ -45,8 +45,11 @@ importers:
 
   apps/web:
     dependencies:
+      '@signaltrail/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
       next:
-        specifier: ^15.0.3
+        specifier: ^15.5.29
         version: 15.5.29(@types/node@20.19.43)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       react:
         specifier: ^19.0.0
