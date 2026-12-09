@@ -4,7 +4,9 @@
  * records are upserted. All names and emails are fictional. The synthetic
  * `checkout-outage` fixture is stored in `ws_demo`; events already stored are
  * reported as duplicates. `repo_demo_checkout` gets a fresh webhook secret on
- * every run, printed with the tokens.
+ * every run, printed with the tokens. The demo incident
+ * `inc_demo_checkout_outage` covers both ws_demo repositories, starting at the
+ * fixture's checkout alert; it is created once and left as reviewers changed it.
  */
 import { readFile } from "node:fs/promises";
 import { PrismaClient, type WorkspaceRole } from "@prisma/client";
@@ -108,6 +110,25 @@ async function main() {
     `checkout-outage events in ws_demo: ${outcomes.created} created, ${outcomes.duplicate} already stored, ${outcomes.conflict} conflicting`,
   );
   if (outcomes.conflict > 0) process.exitCode = 1;
+
+  const demoIncident = await store.findIncident("ws_demo", "inc_demo_checkout_outage");
+  if (demoIncident === null) {
+    const created = await store.createIncident({
+      id: "inc_demo_checkout_outage",
+      workspaceId: "ws_demo",
+      title: "Checkout errors after payment-retry deploy",
+      summary: "Synthetic incident for the checkout-outage replay: checkout error rate alert at 14:23 UTC.",
+      severity: "sev2",
+      startedAt: new Date("2026-03-10T14:23:10Z"),
+      lookbackMinutes: 60,
+      repositoryIds: ["repo_demo_checkout", "repo_demo_docs"],
+      createdById: "usr_olivia_owner",
+    });
+    if (created.outcome !== "created") throw new Error("demo incident repositories are not seeded");
+    console.log("Demo incident: inc_demo_checkout_outage created");
+  } else {
+    console.log(`Demo incident: inc_demo_checkout_outage already exists (${demoIncident.status}, version ${demoIncident.version})`);
+  }
 
   const webhookSecret = generateWebhookSecret();
   await store.setWebhookSecret("ws_demo", "repo_demo_checkout", webhookSecret);

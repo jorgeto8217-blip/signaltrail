@@ -1,6 +1,7 @@
 import type { EventKind, NormalizedEvent } from "@signaltrail/contracts";
 import type { WorkspaceRole } from "../auth/roles.js";
 import type { EventCursor } from "../events/canonical.js";
+import type { IncidentChanges, IncidentSeverity, IncidentState, IncidentStatus } from "../incidents/lifecycle.js";
 
 export interface UserRecord {
   id: string;
@@ -67,6 +68,12 @@ export interface EventQuery {
   kind?: EventKind;
   commitSha?: string;
   repositoryId?: string;
+  /** Only events from one of these repositories; an empty list matches nothing. */
+  repositoryIds?: readonly string[];
+  /** Only events that occurred at or after this moment. */
+  occurredFrom?: Date;
+  /** Only events that occurred at or before this moment. */
+  occurredTo?: Date;
 }
 
 /** A stored webhook delivery, without its payload bytes. */
@@ -198,6 +205,51 @@ export interface DeliveryQuery {
 
 export type DeleteRepositoryResult = "deleted" | "not_found" | "has_events";
 
+export interface IncidentRecord extends IncidentState {
+  id: string;
+  workspaceId: string;
+  createdById: string;
+  createdAt: Date;
+  updatedAt: Date;
+  /** Starts at 1 and goes up by one with every change; writers send the version they read. */
+  version: number;
+}
+
+export type NewIncident = Omit<IncidentRecord, "status" | "mitigatedAt" | "resolvedAt" | "createdAt" | "updatedAt" | "version">;
+
+/** Newest first: (startedAt, id) descending. */
+export interface IncidentCursor {
+  startedAt: string;
+  id: string;
+}
+
+export interface IncidentQuery {
+  /** Return incidents strictly older than this position. */
+  before?: IncidentCursor;
+  limit: number;
+  status?: IncidentStatus;
+  severity?: IncidentSeverity;
+  repositoryId?: string;
+}
+
+/**
+ * - unknown_repository: a repository ID is not connected to this workspace
+ *   (checked again inside the write, so a concurrent disconnect cannot slip through)
+ */
+export type CreateIncidentResult =
+  | { outcome: "created"; incident: IncidentRecord }
+  | { outcome: "unknown_repository" };
+
+/**
+ * - updated / unchanged: `incident` is the stored state afterwards
+ * - stale:              `expectedVersion` is not the stored version; nothing changed
+ * - invalid_transition: the status cannot move there from the stored status
+ */
+export type UpdateIncidentResult =
+  | { outcome: "updated" | "unchanged" | "stale"; incident: IncidentRecord }
+  | { outcome: "invalid_transition"; incident: IncidentRecord; from: IncidentStatus; to: IncidentStatus }
+  | { outcome: "not_found" | "unknown_repository" };
+
 export type RoleChangeResult = "updated" | "not_member" | "last_owner";
 export type RemoveMemberResult = "removed" | "not_member" | "last_owner";
 
@@ -235,8 +287,22 @@ export interface Store {
    */
   findWebhookTarget(repositoryId: string): Promise<WebhookTarget | null>;
   findRepositoryByName(workspaceId: string, owner: string, name: string): Promise<RepositoryRecord | null>;
-  /** Refuses to delete a repository that still has events or webhook deliveries. */
+  /** Refuses to delete a repository that still has events, webhook deliveries or incidents. */
   deleteRepository(workspaceId: string, repositoryId: string): Promise<DeleteRepositoryResult>;
+
+  createIncident(input: NewIncident): Promise<CreateIncidentResult>;
+  findIncident(workspaceId: string, incidentId: string): Promise<IncidentRecord | null>;
+  /** Newest first by start time. */
+  listIncidents(workspaceId: string, query: IncidentQuery): Promise<IncidentRecord[]>;
+  /**
+   * Applies `changes` if the stored version is still `expectedVersion`; the
+   * read, the lifecycle check and the write happen under one row lock.
+   */
+  updateIncident(
+    workspaceId: string,
+    incidentId: string,
+    input: { expectedVersion: number; changes: IncidentChanges; now: Date },
+  ): Promise<UpdateIncidentResult>;
 
   /** Stores a canonical event once; `fingerprint` decides duplicate vs conflict. */
   insertEvent(input: { event: NormalizedEvent; repositoryId: string; fingerprint: string }): Promise<InsertEventResult>;

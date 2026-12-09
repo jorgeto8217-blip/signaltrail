@@ -1,0 +1,152 @@
+:root {
+  color-scheme: light;
+  --text: #1b1f24;
+  --muted: #57606a;
+  --line: #d0d7de;
+  --accent: #0b57d0;
+  --adverse: #a40e26;
+  --adverse-bg: #fff1f2;
+  --marker: #7a4b00;
+  --marker-bg: #fff8e5;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--text);
+}
+
+body {
+  margin: 0;
+  line-height: 1.5;
+}
+
+main {
+  max-width: 72rem;
+  margin: 0 auto;
+  padding: 1.5rem 1rem 3rem;
+}
+
+a {
+  color: var(--accent);
+}
+
+a:focus-visible,
+button:focus-visible,
+select:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+code,
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9em;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.breadcrumbs {
+  font-size: 0.9rem;
+  margin-bottom: 0.5rem;
+}
+
+dl.facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.25rem 1rem;
+}
+
+dl.facts dt {
+  font-weight: 600;
+}
+
+dl.facts dd {
+  margin: 0;
+}
+
+form.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: flex-end;
+  margin: 1rem 0;
+}
+
+form.filters label {
+  display: flex;
+  flex-direction: column;
+  font-size: 0.9rem;
+}
+
+.notice {
+  border: 1px solid var(--marker);
+  background: var(--marker-bg);
+  padding: 0.5rem 0.75rem;
+}
+
+.table-scroll {
+  overflow-x: auto;
+}
+
+table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+th,
+td {
+  border-bottom: 1px solid var(--line);
+  padding: 0.4rem 0.5rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+tr.adverse td {
+  background: var(--adverse-bg);
+}
+
+.adverse-tag {
+  color: var(--adverse);
+  font-weight: 600;
+}
+
+tr.start-divider td {
+  background: var(--marker-bg);
+  color: var(--marker);
+  font-weight: 600;
+  border-top: 2px solid var(--marker);
+}
+
+.pager {
+  display: flex;
+  gap: 1rem;
+  margin-top: 1rem;
+}
+
+ul.correlations {
+  list-style: none;
+  padding: 0;
+}
+
+ul.correlations li {
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0.5rem 0.75rem;
+  margin-bottom: 0.5rem;
+}
+
+ul.correlations li p {
+  margin: 0.4rem 0;
+}
+
+.strength-tag {
+  display: inline-block;
+  border: 1px solid currentColor;
+  border-radius: 3px;
+  padding: 0 0.35rem;
+  font-size: 0.85em;
+  font-weight: 600;
+}
+
+.strength-tag.time_only {
+  border-style: dashed;
+}

@@ -45,7 +45,7 @@ export const repositoryHasEvents = () =>
   new HttpError(
     409,
     "repository_has_events",
-    "This repository has stored events or webhook deliveries; they are evidence and are kept, so it cannot be disconnected.",
+    "This repository has stored events, webhook deliveries or incidents; they are evidence and are kept, so it cannot be disconnected.",
   );
 
 export const eventNotFound = () => new HttpError(404, "event_not_found", "Event not found.");
@@ -78,3 +78,15 @@ export const deliveryConflict = (recordId: string) =>
     "This delivery ID was already received with a different event or payload; the first one is kept.",
     { recordId },
   );
+
+export const incidentNotFound = () => new HttpError(404, "incident_not_found", "Incident not found.");
+
+export const invalidIncident = (issues: unknown) =>
+  new HttpError(422, "invalid_incident", "The incident refers to data this workspace does not have.", { issues });
+
+/** `details.current` is the stored incident, so the client can show what changed. */
+export const staleVersion = (current: unknown) =>
+  new HttpError(409, "stale_version", "The incident changed since you read it; reload and try again.", { current });
+
+export const invalidTransition = (from: string, to: string, allowed: readonly string[]) =>
+  new HttpError(409, "invalid_transition", `An incident cannot move from ${from} to ${to}.`, { from, to, allowed });

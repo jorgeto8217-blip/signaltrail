@@ -2,6 +2,13 @@ import { Prisma, type PrismaClient } from "@prisma/client";
 import { NormalizedEventSchema, type NormalizedEvent } from "@signaltrail/contracts";
 import type { WorkspaceRole } from "../auth/roles.js";
 import {
+  applyIncidentChanges,
+  normalizeRepositoryIds,
+  type IncidentChanges,
+  type IncidentSeverity,
+  type IncidentStatus,
+} from "../incidents/lifecycle.js";
+import {
   compareMembers,
   repositoryKey,
   DeliveryProcessingError,
@@ -11,9 +18,13 @@ import {
   type DeliveryQuery,
   type DeliveryRecord,
   type EventQuery,
+  type CreateIncidentResult,
   type EventRecord,
+  type IncidentQuery,
+  type IncidentRecord,
   type InsertEventResult,
   type NewDelivery,
+  type NewIncident,
   type PendingDelivery,
   type ProcessingStatus,
   type RecordDeliveryResult,
@@ -21,6 +32,7 @@ import {
   type RepositoryRecord,
   type RoleChangeResult,
   type Store,
+  type UpdateIncidentResult,
 } from "./types.js";
 
 const repositorySelect = {
@@ -123,6 +135,65 @@ function toDeliveryRecord(row: DeliveryRow): DeliveryRecord {
       retryAfter: row.retry_after,
     },
   };
+}
+
+interface IncidentRow {
+  id: string;
+  workspace_id: string;
+  title: string;
+  summary: string | null;
+  severity: IncidentSeverity;
+  status: IncidentStatus;
+  started_at: Date;
+  mitigated_at: Date | null;
+  resolved_at: Date | null;
+  lookback_minutes: number;
+  created_by_id: string;
+  created_at: Date;
+  updated_at: Date;
+  version: number;
+  repository_ids: string[];
+}
+
+/** Repository IDs come back sorted bytewise, like `normalizeRepositoryIds`. */
+const incidentColumns = Prisma.sql`i.id, i.workspace_id, i.title, i.summary, i.severity, i.status, i.started_at,
+  i.mitigated_at, i.resolved_at, i.lookback_minutes, i.created_by_id, i.created_at, i.updated_at, i.version,
+  ARRAY(SELECT r.repository_id FROM incident_repositories r
+        WHERE r.workspace_id = i.workspace_id AND r.incident_id = i.id
+        ORDER BY r.repository_id COLLATE "C") AS repository_ids`;
+
+function toIncidentRecord(row: IncidentRow): IncidentRecord {
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    title: row.title,
+    summary: row.summary,
+    severity: row.severity,
+    status: row.status,
+    startedAt: row.started_at,
+    mitigatedAt: row.mitigated_at,
+    resolvedAt: row.resolved_at,
+    lookbackMinutes: Number(row.lookback_minutes),
+    repositoryIds: row.repository_ids,
+    createdById: row.created_by_id,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    version: Number(row.version),
+  };
+}
+
+async function selectIncident(
+  db: PrismaClient | Prisma.TransactionClient,
+  workspaceId: string,
+  incidentId: string,
+  lock = false,
+): Promise<IncidentRecord | null> {
+  const rows = await db.$queryRaw<IncidentRow[]>`
+    SELECT ${incidentColumns} FROM incidents i
+    WHERE i.workspace_id = ${workspaceId} AND i.id = ${incidentId}
+    ${lock ? Prisma.sql`FOR UPDATE` : Prisma.empty}`;
+  const [row] = rows;
+  return row === undefined ? null : toIncidentRecord(row);
 }
 
 function isUniqueViolation(error: unknown): boolean {
@@ -304,6 +375,86 @@ export class PrismaStore implements Store {
     }
   }
 
+  async createIncident(input: NewIncident): Promise<CreateIncidentResult> {
+    const { repositoryIds, workspaceId, id, ...fields } = input;
+    try {
+      return await this.db.$transaction(async (tx) => {
+        await tx.incident.create({ data: { ...fields, id, workspaceId } });
+        await tx.incidentRepository.createMany({
+          data: normalizeRepositoryIds(repositoryIds).map((repositoryId) => ({ workspaceId, incidentId: id, repositoryId })),
+        });
+        const incident = await selectIncident(tx, workspaceId, id);
+        return { outcome: "created" as const, incident: incident! };
+      });
+    } catch (error) {
+      // The composite key to repository_connections rejects IDs from other workspaces.
+      if (isForeignKeyViolation(error)) return { outcome: "unknown_repository" };
+      throw error;
+    }
+  }
+
+  async findIncident(workspaceId: string, incidentId: string) {
+    return selectIncident(this.db, workspaceId, incidentId);
+  }
+
+  async listIncidents(workspaceId: string, query: IncidentQuery) {
+    const filters = [Prisma.sql`i.workspace_id = ${workspaceId}`];
+    if (query.status !== undefined) filters.push(Prisma.sql`i.status = ${query.status}`);
+    if (query.severity !== undefined) filters.push(Prisma.sql`i.severity = ${query.severity}`);
+    if (query.repositoryId !== undefined) {
+      filters.push(Prisma.sql`EXISTS (SELECT 1 FROM incident_repositories r
+        WHERE r.workspace_id = i.workspace_id AND r.incident_id = i.id AND r.repository_id = ${query.repositoryId})`);
+    }
+    const { before } = query;
+    if (before !== undefined) {
+      filters.push(Prisma.sql`(i.started_at, i.id COLLATE "C") < (${new Date(before.startedAt)}::timestamptz, ${before.id})`);
+    }
+    const rows = await this.db.$queryRaw<IncidentRow[]>`
+      SELECT ${incidentColumns} FROM incidents i
+      WHERE ${Prisma.join(filters, " AND ")}
+      ORDER BY i.started_at DESC, i.id COLLATE "C" DESC
+      LIMIT ${query.limit}`;
+    return rows.map(toIncidentRecord);
+  }
+
+  async updateIncident(
+    workspaceId: string,
+    incidentId: string,
+    input: { expectedVersion: number; changes: IncidentChanges; now: Date },
+  ): Promise<UpdateIncidentResult> {
+    try {
+      return await this.db.$transaction(async (tx): Promise<UpdateIncidentResult> => {
+        const current = await selectIncident(tx, workspaceId, incidentId, true);
+        if (current === null) return { outcome: "not_found" };
+        if (current.version !== input.expectedVersion) return { outcome: "stale", incident: current };
+        const result = applyIncidentChanges(current, input.changes, input.now);
+        if (result.outcome === "invalid_transition") return { ...result, incident: current };
+        if (result.outcome === "unchanged") return { outcome: "unchanged", incident: current };
+
+        const next = result.state;
+        await tx.$executeRaw`
+          UPDATE incidents SET title = ${next.title}, summary = ${next.summary}, severity = ${next.severity},
+            status = ${next.status}, mitigated_at = ${next.mitigatedAt}, resolved_at = ${next.resolvedAt},
+            lookback_minutes = ${next.lookbackMinutes}, updated_at = now(), version = version + 1
+          WHERE workspace_id = ${workspaceId} AND id = ${incidentId}`;
+        if (next.repositoryIds.join(",") !== current.repositoryIds.join(",")) {
+          await tx.incidentRepository.deleteMany({
+            where: { workspaceId, incidentId, repositoryId: { notIn: next.repositoryIds } },
+          });
+          await tx.incidentRepository.createMany({
+            data: next.repositoryIds.map((repositoryId) => ({ workspaceId, incidentId, repositoryId })),
+            skipDuplicates: true,
+          });
+        }
+        const updated = await selectIncident(tx, workspaceId, incidentId);
+        return { outcome: "updated", incident: updated! };
+      });
+    } catch (error) {
+      if (isForeignKeyViolation(error)) return { outcome: "unknown_repository" };
+      throw error;
+    }
+  }
+
   async insertEvent(input: { event: NormalizedEvent; repositoryId: string; fingerprint: string }): Promise<InsertEventResult> {
     return insertEventRow(this.db, input);
   }
@@ -313,6 +464,12 @@ export class PrismaStore implements Store {
     if (query.kind !== undefined) filters.push(Prisma.sql`kind = ${query.kind}`);
     if (query.commitSha !== undefined) filters.push(Prisma.sql`commit_sha = ${query.commitSha}`);
     if (query.repositoryId !== undefined) filters.push(Prisma.sql`repository_id = ${query.repositoryId}`);
+    if (query.repositoryIds !== undefined) {
+      if (query.repositoryIds.length === 0) return [];
+      filters.push(Prisma.sql`repository_id IN (${Prisma.join(query.repositoryIds)})`);
+    }
+    if (query.occurredFrom !== undefined) filters.push(Prisma.sql`occurred_at >= ${query.occurredFrom}`);
+    if (query.occurredTo !== undefined) filters.push(Prisma.sql`occurred_at <= ${query.occurredTo}`);
     const { after } = query;
     if (after !== undefined) {
       filters.push(
