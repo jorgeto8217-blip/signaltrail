@@ -3,10 +3,12 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import {
   ApiError,
+  getCorrelations,
   getIncident,
   getTimeline,
   getWorkspace,
   listRepositories,
+  type CorrelationsAnswer,
   type Incident,
   type Repository,
   type TimelinePage,
@@ -27,6 +29,7 @@ import {
   shortSha,
   startDividerIndex,
 } from "../../../../../lib/evidence";
+import { STRENGTH_LABELS, citedEventIds, ruleLabel, splitByStrength } from "../../../../../lib/correlations";
 import { apiProblem } from "../../../../errors";
 
 export const dynamic = "force-dynamic";
@@ -70,6 +73,15 @@ export default async function EvidencePage({ params, searchParams }: Props) {
     }
   } catch (error) {
     return apiProblem(error);
+  }
+
+  // Correlations are secondary to the evidence: if they can't be read, the
+  // timeline still renders with a notice in their place.
+  let correlations: CorrelationsAnswer | null = null;
+  try {
+    correlations = await getCorrelations(workspaceId, incidentId);
+  } catch {
+    correlations = null;
   }
 
   // The timeline answer carries the window it was read with; prefer it over the
@@ -118,6 +130,8 @@ export default async function EvidencePage({ params, searchParams }: Props) {
         <dt>Version</dt>
         <dd>{version}</dd>
       </dl>
+
+      <Correlations answer={correlations} names={names} startedAt={incident.startedAt} />
 
       <h2>Evidence</h2>
       <p className="muted">
@@ -249,5 +263,84 @@ function StartDivider({ startedAt }: { startedAt: string }) {
     <tr className="start-divider">
       <td colSpan={5}>Incident started {formatUtc(startedAt)}</td>
     </tr>
+  );
+}
+
+function Correlations({
+  answer,
+  names,
+  startedAt,
+}: {
+  answer: CorrelationsAnswer | null;
+  names: Map<string, string>;
+  startedAt: string;
+}) {
+  if (answer === null) {
+    return (
+      <section aria-labelledby="correlations">
+        <h2 id="correlations">Correlations</h2>
+        <p className="notice" role="status">
+          Correlations could not be loaded. The evidence below is unaffected.
+        </p>
+      </section>
+    );
+  }
+  const { exact, timeOnly } = splitByStrength(answer.data);
+  const groups = [
+    { strength: "exact_commit" as const, items: exact },
+    { strength: "time_only" as const, items: timeOnly },
+  ];
+  return (
+    <section aria-labelledby="correlations">
+      <h2 id="correlations">Correlations</h2>
+      <p className="muted">{answer.caveat}</p>
+      {answer.truncated && (
+        <p className="notice" role="status">
+          The window holds more deployments or alerts than one request reads; some correlations may be missing.
+        </p>
+      )}
+      {groups.map(({ strength, items }) => (
+        <div key={strength} className={`correlation-group ${strength}`}>
+          <h3>
+            {STRENGTH_LABELS[strength].title} <span className="muted">({items.length})</span>
+          </h3>
+          <p className="muted">{STRENGTH_LABELS[strength].note}</p>
+          {items.length === 0 ? (
+            <p>None in this window.</p>
+          ) : (
+            <ul className="correlations">
+              {items.map((c) => (
+                <li key={`${c.rule}:${c.repositoryId}:${c.deployment.deploymentId}:${c.commitSha}`}>
+                  <span className={`strength-tag ${strength}`}>{STRENGTH_LABELS[strength].badge}</span>{" "}
+                  <strong>
+                    {c.deployment.deploymentId} · {names.get(c.repositoryId) ?? c.repositoryId}
+                  </strong>{" "}
+                  <span className="muted">
+                    ({formatOffset(c.deployment.firstStatusAt, startedAt)}, commit{" "}
+                    <span className="mono" title={c.commitSha}>
+                      {shortSha(c.commitSha)}
+                    </span>
+                    )
+                  </span>
+                  <p>{c.explanation}</p>
+                  <div className="muted">
+                    Rule <span className="mono">{ruleLabel(c)}</span>
+                    {c.strength === "time_only" && <> · proximity {c.parameters.proximityMinutes} min</>} · cites{" "}
+                    {citedEventIds(c).map((id, i) => (
+                      <span key={id}>
+                        {i > 0 && ", "}
+                        <a className="mono" href={`#${id}`}>
+                          {id}
+                        </a>
+                      </span>
+                    ))}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ))}
+    </section>
   );
 }

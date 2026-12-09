@@ -157,3 +157,60 @@ export function getTimeline(
     limit: query.limit?.toString(),
   });
 }
+
+export interface CorrelationDeployment {
+  deploymentId: string;
+  environment: string;
+  latestState: string;
+  firstStatusAt: string;
+  lastStatusAt: string;
+  statusEventIds: string[];
+  adverse: boolean;
+}
+
+interface CorrelationBase {
+  ruleVersion: number;
+  repositoryId: string;
+  commitSha: string;
+  deployment: CorrelationDeployment;
+  evidenceIds: string[];
+  explanation: string;
+}
+
+export interface ExactCommitCorrelation extends CorrelationBase {
+  rule: "exact_sha";
+  strength: "exact_commit";
+  matches: { eventId: string; relation: string; adverse: boolean; label: string; summary: string; occurredAt: string }[];
+  sameCommitOutsideWindow: number;
+  matchesTruncated: boolean;
+}
+
+export interface TimeOnlyCorrelation extends CorrelationBase {
+  rule: "time_window";
+  strength: "time_only";
+  parameters: { proximityMinutes: number };
+  secondsBeforeStart: number;
+  followingAlerts: {
+    eventId: string;
+    occurredAt: string;
+    secondsAfterDeployment: number;
+    sameRepository: boolean;
+    label: string;
+    summary: string;
+  }[];
+  alertsTruncated: number;
+}
+
+export type Correlation = ExactCommitCorrelation | TimeOnlyCorrelation;
+
+export interface CorrelationsAnswer {
+  data: Correlation[];
+  rules: { id: string; version: number; description: string }[];
+  caveat: string;
+  truncated: boolean;
+  incident: { id: string; version: number; repositoryIds: string[]; evidenceWindow: EvidenceWindow };
+}
+
+export function getCorrelations(workspaceId: string, incidentId: string): Promise<CorrelationsAnswer> {
+  return get<CorrelationsAnswer>(`${ws(workspaceId)}/incidents/${encodeURIComponent(incidentId)}/correlations`);
+}

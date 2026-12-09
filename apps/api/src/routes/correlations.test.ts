@@ -46,6 +46,8 @@ async function createIncident(body: object = {}) {
 }
 
 type Correlation = {
+  rule: string;
+  strength: string;
   repositoryId: string;
   commitSha: string;
   deployment: { deploymentId: string };
@@ -57,14 +59,18 @@ type Correlation = {
 async function correlations(incidentId: string) {
   const res = await ctx.call("vera", "GET", `${incidents}/${incidentId}/correlations`);
   expect(res.statusCode).toBe(200);
-  return res.json() as { data: Correlation[]; rules: unknown[]; caveat: string; truncated: boolean; incident: object };
+  const body = res.json() as { data: Correlation[]; rules: unknown[]; caveat: string; truncated: boolean; incident: object };
+  return { ...body, all: body.data, data: body.data.filter((c) => c.rule === "exact_sha") };
 }
 
 describe("incident correlations", () => {
   it("matches each deployment to the same-commit PR and checks", async () => {
     const incident = await createIncident();
     const body = await correlations(incident.id);
-    expect(body.rules).toEqual([expect.objectContaining({ id: "exact_sha", version: 1 })]);
+    expect(body.rules).toEqual([
+      expect.objectContaining({ id: "exact_sha", version: 1 }),
+      expect.objectContaining({ id: "time_window", version: 1 }),
+    ]);
     expect(body.caveat).toMatch(/not that a change caused the incident/);
     expect(body.truncated).toBe(false);
     expect(body.incident).toEqual({
@@ -92,7 +98,7 @@ describe("incident correlations", () => {
     const timeline = await ctx.call("vera", "GET", `${incidents}/${incident.id}/timeline?limit=200`);
     const onTimeline = new Set(timeline.json().data.map((e: { id: string }) => e.id));
 
-    for (const c of body.data) for (const id of c.evidenceIds) expect(onTimeline.has(id), id).toBe(true);
+    for (const c of body.all) for (const id of c.evidenceIds) expect(onTimeline.has(id), id).toBe(true);
     const prod = body.data.find((c) => c.repositoryId === checkout)!;
     expect(prod.matches.map((m) => m.eventId)).toEqual(["evt_check_9001_unit", "evt_check_9002_integration"]);
     expect(prod.sameCommitOutsideWindow).toBe(1);
@@ -113,9 +119,35 @@ describe("incident correlations", () => {
     expect(body.data.find((c) => c.repositoryId === checkout)!.sameCommitOutsideWindow).toBe(0);
   });
 
+  it("lists time-only associations after exact-commit matches", async () => {
+    const incident = await createIncident();
+    const body = await correlations(incident.id);
+    expect(body.all.map((c) => [c.strength, c.deployment.deploymentId])).toEqual([
+      ["exact_commit", "deployment-7"],
+      ["exact_commit", "deployment-88"],
+      ["time_only", "deployment-7"],
+      ["time_only", "deployment-88"],
+    ]);
+    const timeOnly = body.all.find((c) => c.rule === "time_window" && c.repositoryId === checkout) as Correlation & {
+      secondsBeforeStart: number;
+      followingAlerts: { eventId: string }[];
+      explanation: string;
+    };
+    expect(timeOnly.secondsBeforeStart).toBe(460);
+    expect(timeOnly.followingAlerts.map((a) => a.eventId)).toEqual(["evt_alert_checkout_5xx"]);
+    expect(timeOnly.explanation).toMatch(/only close in time/);
+  });
+
+  it("drops a time-only association once the incident start moves past the proximity", async () => {
+    const incident = await createIncident({ startedAt: "2026-03-10T16:00:00Z" });
+    const body = await correlations(incident.id);
+    expect(body.all.filter((c) => c.rule === "time_window")).toEqual([]);
+    expect(body.data).toHaveLength(2);
+  });
+
   it("returns no correlations when the covered repositories have no deployments", async () => {
     const quiet = await createIncident({ repositoryIds: [quietRepo] });
-    expect((await correlations(quiet.id)).data).toEqual([]);
+    expect((await correlations(quiet.id)).all).toEqual([]);
   });
 
   it("refuses query parameters and hides incidents from other workspaces", async () => {

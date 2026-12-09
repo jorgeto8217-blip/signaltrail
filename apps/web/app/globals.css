@@ -121,3 +121,32 @@ tr.start-divider td {
   gap: 1rem;
   margin-top: 1rem;
 }
+
+ul.correlations {
+  list-style: none;
+  padding: 0;
+}
+
+ul.correlations li {
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0.5rem 0.75rem;
+  margin-bottom: 0.5rem;
+}
+
+ul.correlations li p {
+  margin: 0.4rem 0;
+}
+
+.strength-tag {
+  display: inline-block;
+  border: 1px solid currentColor;
+  border-radius: 3px;
+  padding: 0 0.35rem;
+  font-size: 0.85em;
+  font-weight: 600;
+}
+
+.strength-tag.time_only {
+  border-style: dashed;
+}

@@ -82,7 +82,7 @@ export const commitKey = (repositoryId: string, commitSha: string) => `${reposit
 const ADVERSE_CHECK = new Set(["failure", "timed_out"]);
 const ADVERSE_DEPLOY = new Set(["failure", "error"]);
 
-const byTimeline = (a: EventRecord, b: EventRecord) => compareEvents(a.event, b.event);
+export const byTimeline = (a: EventRecord, b: EventRecord) => compareEvents(a.event, b.event);
 
 export function insideWindow(event: NormalizedEvent, window: EvidenceWindow): boolean {
   const at = Date.parse(event.occurredAt);
@@ -100,7 +100,7 @@ export function deploymentCommits(statuses: readonly EventRecord[]): { repositor
   return [...seen.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, v]) => v);
 }
 
-function shortSha(sha: string) {
+export function shortSha(sha: string) {
   return sha.slice(0, 7);
 }
 
@@ -132,7 +132,7 @@ function describeMatch(event: NormalizedEvent): Omit<ExactShaMatch, "eventId" | 
   }
 }
 
-function plural(n: number, word: string) {
+export function plural(n: number, word: string) {
   return `${n} ${word}${n === 1 ? "" : "s"}`;
 }
 
@@ -162,6 +162,47 @@ function explain(c: Omit<ExactShaCorrelation, "explanation">): string {
   return text;
 }
 
+/** One deployment (repository + deployment ID + commit) with its status events inside the window. */
+export interface DeploymentGroup {
+  repositoryId: string;
+  /** Status events inside the window, in timeline order (never empty). */
+  statuses: EventRecord[];
+  first: DeploymentEvent;
+  last: DeploymentEvent;
+}
+
+/** Groups in-window deployment statuses per deployment, in timeline order of each deployment's first status. */
+export function groupDeployments(statuses: readonly EventRecord[], window: EvidenceWindow): DeploymentGroup[] {
+  const groups = new Map<string, { repositoryId: string; statuses: EventRecord[] }>();
+  for (const r of [...statuses].sort(byTimeline)) {
+    if (r.event.kind !== "deployment.status" || !insideWindow(r.event, window)) continue;
+    const key = JSON.stringify([r.repositoryId, r.event.data.deploymentId, r.event.commitSha]);
+    const group = groups.get(key) ?? { repositoryId: r.repositoryId, statuses: [] };
+    group.statuses.push(r);
+    groups.set(key, group);
+  }
+  return [...groups.values()].map((g) => ({
+    ...g,
+    first: g.statuses[0]!.event as DeploymentEvent,
+    last: g.statuses.at(-1)!.event as DeploymentEvent,
+  }));
+}
+
+/** The `deployment` block shared by every rule that reports on a deployment. */
+export function deploymentFacts(statuses: readonly EventRecord[]): ExactShaCorrelation["deployment"] {
+  const first = statuses[0]!.event as DeploymentEvent;
+  const last = statuses.at(-1)!.event as DeploymentEvent;
+  return {
+    deploymentId: first.data.deploymentId,
+    environment: last.data.environment,
+    latestState: last.data.state,
+    firstStatusAt: new Date(first.occurredAt).toISOString(),
+    lastStatusAt: new Date(last.occurredAt).toISOString(),
+    statusEventIds: statuses.map((s) => s.event.id),
+    adverse: statuses.some((s) => s.event.kind === "deployment.status" && ADVERSE_DEPLOY.has(s.event.data.state)),
+  };
+}
+
 /**
  * Builds one correlation per deployment (repository + deployment ID + commit)
  * that has a status inside the window. `sameCommit` holds, per `commitKey`,
@@ -173,19 +214,8 @@ export function correlateByExactSha(input: {
   sameCommit: ReadonlyMap<string, SameCommitEvents>;
   window: EvidenceWindow;
 }): ExactShaCorrelation[] {
-  const groups = new Map<string, { repositoryId: string; statuses: EventRecord[] }>();
-  for (const r of [...input.deploymentStatuses].sort(byTimeline)) {
-    if (r.event.kind !== "deployment.status" || !insideWindow(r.event, input.window)) continue;
-    const key = JSON.stringify([r.repositoryId, r.event.data.deploymentId, r.event.commitSha]);
-    const group = groups.get(key) ?? { repositoryId: r.repositoryId, statuses: [] };
-    group.statuses.push(r);
-    groups.set(key, group);
-  }
-
   const correlations: ExactShaCorrelation[] = [];
-  for (const { repositoryId, statuses } of groups.values()) {
-    const first = statuses[0]!.event as DeploymentEvent;
-    const last = statuses.at(-1)!.event as DeploymentEvent;
+  for (const { repositoryId, statuses, first } of groupDeployments(input.deploymentStatuses, input.window)) {
     const own = new Set(statuses.map((s) => s.event.id));
     const lookup = input.sameCommit.get(commitKey(repositoryId, first.commitSha)) ?? { events: [], truncated: false };
 
@@ -214,15 +244,7 @@ export function correlateByExactSha(input: {
       strength: "exact_commit",
       repositoryId,
       commitSha: first.commitSha,
-      deployment: {
-        deploymentId: first.data.deploymentId,
-        environment: last.data.environment,
-        latestState: last.data.state,
-        firstStatusAt: new Date(first.occurredAt).toISOString(),
-        lastStatusAt: new Date(last.occurredAt).toISOString(),
-        statusEventIds: statuses.map((s) => s.event.id),
-        adverse: statuses.some((s) => s.event.kind === "deployment.status" && ADVERSE_DEPLOY.has(s.event.data.state)),
-      },
+      deployment: deploymentFacts(statuses),
       matches,
       sameCommitOutsideWindow: outside,
       matchesTruncated: lookup.truncated,
