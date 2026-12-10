@@ -93,3 +93,20 @@ export const invalidTransition = (from: string, to: string, allowed: readonly st
 
 export const investigationNotFound = () =>
   new HttpError(404, "investigation_not_found", "Investigation run not found.");
+
+/**
+ * The investigator returned a report that failed citation validation (an
+ * unknown evidence ID, a missing citation, a malformed report). Nothing is
+ * stored; `details.issues` says what was wrong.
+ */
+export const invalidInvestigationReport = (details: {
+  investigator: { name: string; version: number };
+  issues: unknown;
+  issuesOmitted: number;
+}) =>
+  new HttpError(
+    502,
+    "invalid_investigation_report",
+    "The investigator returned a report that cites evidence outside this investigation or is malformed; it was not stored.",
+    details,
+  );

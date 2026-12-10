@@ -6,11 +6,14 @@ import { registerInvestigationRoutes } from "./routes/investigations.js";
 import { registerRepositoryRoutes } from "./routes/repositories.js";
 import { registerWebhookRoutes } from "./routes/webhooks.js";
 import { registerWorkspaceRoutes } from "./routes/workspaces.js";
+import type { Investigator } from "./investigator/mock.js";
 import type { Store } from "./store/types.js";
 
 export interface ServerOptions {
   logger?: boolean;
   store: Store;
+  /** Investigators by request name; the deterministic mock by default. */
+  investigators?: Record<"mock", Investigator>;
 }
 
 export function buildServer(options: ServerOptions) {
@@ -40,7 +43,7 @@ export function buildServer(options: ServerOptions) {
   registerRepositoryRoutes(app, options.store);
   registerEventRoutes(app, options.store);
   registerIncidentRoutes(app, options.store);
-  registerInvestigationRoutes(app, options.store);
+  registerInvestigationRoutes(app, options.store, options.investigators);
   registerWebhookRoutes(app, options.store);
 
   return app;

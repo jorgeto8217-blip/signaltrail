@@ -1,10 +1,11 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { requireMembership } from "../auth/guard.js";
-import { incidentNotFound, invalidRequest, investigationNotFound } from "../errors.js";
+import { incidentNotFound, invalidInvestigationReport, invalidRequest, investigationNotFound } from "../errors.js";
 import { looksLikeId, newId } from "../ids.js";
 import { correlateIncident } from "../incidents/correlations.js";
 import { evidenceWindow } from "../incidents/lifecycle.js";
+import { validateReport } from "../investigator/citations.js";
 import {
   MAX_CANDIDATE_EVENTS,
   MAX_PACK_CORRELATIONS,
@@ -111,7 +112,9 @@ export function registerInvestigationRoutes(
     return incident;
   }
 
-  // Runs an investigator over a bounded evidence pack and stores the result.
+  // Runs an investigator over a bounded evidence pack, validates the report's
+  // citations against the pack (502 `invalid_investigation_report`, nothing
+  // stored) and stores the result.
   // The same incident version and the same evidence give back the stored run
   // (200, `reused: true`) instead of a second report.
   app.post<{ Params: IncidentParams }>(base, async (request, reply) => {
@@ -123,6 +126,20 @@ export function registerInvestigationRoutes(
     const investigator = investigators[body.investigator];
     const evidence = await buildEvidencePack(store, incident);
     const digest = evidenceDigest(evidence);
+    // The report is untrusted output: it is stored only if every citation
+    // points at an event of this pack.
+    const checked = validateReport(await investigator.investigate(evidence), evidence);
+    if (!checked.ok) {
+      request.log.warn(
+        { investigator: investigator.name, issues: checked.issues.map((i) => i.code) },
+        "investigation report rejected",
+      );
+      throw invalidInvestigationReport({
+        investigator: { name: investigator.name, version: investigator.version },
+        issues: checked.issues,
+        issuesOmitted: checked.issuesOmitted,
+      });
+    }
     const result = await store.createInvestigationRun({
       id: newId("inv"),
       workspaceId,
@@ -132,7 +149,7 @@ export function registerInvestigationRoutes(
       investigatorVersion: investigator.version,
       evidenceDigest: digest,
       evidence,
-      report: await investigator.investigate(evidence),
+      report: checked.report,
       requestedById: user.id,
     });
     if (result.outcome === "incident_not_found") throw incidentNotFound();

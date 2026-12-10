@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import type { NormalizedEvent } from "@signaltrail/contracts";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { MAX_EVIDENCE_ITEMS } from "../investigator/evidence.js";
+import { MAX_EVIDENCE_ITEMS, type EvidencePack } from "../investigator/evidence.js";
+import { MockInvestigator, type InvestigationReport, type Investigator } from "../investigator/mock.js";
 import { setup } from "../test-support.js";
 
 const fixture = JSON.parse(
@@ -175,5 +176,82 @@ describe("investigations", () => {
     const foreign = await ctx.call("gabe", "GET", `/v1/workspaces/${globex}/incidents/${globexIncident}/investigations/${run.id}`);
     expect(foreign.json().error.code).toBe("investigation_not_found");
     expect((await ctx.call("gabe", "GET", `${url}/${run.id}`)).statusCode).toBe(404);
+  });
+});
+
+/** Wraps the mock and lets a test rewrite its report, like a model that misbehaves. */
+class TamperingInvestigator implements Investigator {
+  readonly name = "mock";
+  readonly version = 1;
+  private readonly inner = new MockInvestigator();
+  constructor(private readonly tamper: (report: InvestigationReport, pack: EvidencePack) => unknown) {}
+  async investigate(pack: EvidencePack): Promise<InvestigationReport> {
+    return this.tamper(await this.inner.investigate(pack), pack) as InvestigationReport;
+  }
+}
+
+describe("investigation citation validation", () => {
+  async function runWith(tamper: (report: InvestigationReport, pack: EvidencePack) => unknown) {
+    await ctx.app.close();
+    ctx = setup({ investigators: { mock: new TamperingInvestigator(tamper) } });
+    ({ acme, globex, globexRepo } = await ctx.twoWorkspaces());
+    const connect = async (name: string) =>
+      (await ctx.call("olivia", "POST", `/v1/workspaces/${acme}/repositories`, { owner: "acme-demo", name })).json()
+        .data.id as string;
+    checkout = await connect("checkout-service");
+    docs = await connect("storefront-docs");
+    await ctx.call("marco", "POST", `/v1/workspaces/${acme}/events`, { events: outage(acme) });
+    incidents = `/v1/workspaces/${acme}/incidents`;
+    const incident = await createIncident();
+    const url = `${incidents}/${incident.id}/investigations`;
+    return { url, res: await ctx.call("marco", "POST", url, {}) };
+  }
+
+  it("rejects a report with an unknown evidence ID and stores nothing", async () => {
+    const { url, res } = await runWith((report) => {
+      report.findings[0]!.evidenceIds.push("evt_not_in_this_incident");
+      return report;
+    });
+    expect(res.statusCode).toBe(502);
+    expect(res.json().error).toEqual({
+      code: "invalid_investigation_report",
+      message: expect.stringMatching(/was not stored/),
+      details: {
+        investigator: { name: "mock", version: 1 },
+        issues: [
+          {
+            code: "unknown_evidence_id",
+            path: "findings.0.evidenceIds.1",
+            message: expect.any(String),
+            evidenceId: "evt_not_in_this_incident",
+          },
+        ],
+        issuesOmitted: 0,
+      },
+    });
+    expect((await ctx.call("vera", "GET", url)).json().data).toEqual([]);
+  });
+
+  it("rejects citations of another workspace's events", async () => {
+    const { res } = await runWith((report) => {
+      report.suggestedChecks[0]!.evidenceIds = ["evt_globex_payments_1"];
+      return report;
+    });
+    expect(res.json().error.details.issues).toMatchObject([
+      { code: "unknown_evidence_id", path: "suggestedChecks.0.evidenceIds.0" },
+    ]);
+  });
+
+  it("rejects malformed reports and keeps extra fields out of storage", async () => {
+    const { url, res } = await runWith((report) => ({ ...report, rootCause: "deployment-88" }));
+    expect(res.statusCode).toBe(502);
+    expect(res.json().error.details.issues).toMatchObject([{ code: "invalid_shape" }]);
+    expect((await ctx.call("vera", "GET", url)).json().data).toEqual([]);
+  });
+
+  it("stores a valid report as returned", async () => {
+    const { res } = await runWith((report) => report);
+    expect(res.statusCode).toBe(201);
+    expect(res.json().data.report.findings.length).toBeGreaterThan(0);
   });
 });
