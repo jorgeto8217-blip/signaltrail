@@ -1,0 +1,163 @@
+import type { FastifyInstance } from "fastify";
+import { z } from "zod";
+import { requireMembership } from "../auth/guard.js";
+import { incidentNotFound, invalidRequest, investigationNotFound } from "../errors.js";
+import { looksLikeId, newId } from "../ids.js";
+import { correlateIncident } from "../incidents/correlations.js";
+import { evidenceWindow } from "../incidents/lifecycle.js";
+import {
+  MAX_CANDIDATE_EVENTS,
+  MAX_PACK_CORRELATIONS,
+  evidenceDigest,
+  selectEvidence,
+  type EvidencePack,
+} from "../investigator/evidence.js";
+import { MockInvestigator, type Investigator } from "../investigator/mock.js";
+import type { EventRecord, IncidentRecord, InvestigationRunRecord, Store } from "../store/types.js";
+import { parseBody } from "./validation.js";
+
+type IncidentParams = { workspaceId: string; incidentId: string };
+type RunParams = IncidentParams & { runId: string };
+
+const CreateInvestigationBody = z.object({ investigator: z.enum(["mock"]).default("mock") }).strict();
+
+const ListInvestigationsQuery = z
+  .object({ limit: z.coerce.number().int().min(1).max(50).default(20) })
+  .strict();
+
+export const investigationView = (r: InvestigationRunRecord) => ({
+  id: r.id,
+  incidentId: r.incidentId,
+  incidentVersion: r.incidentVersion,
+  investigator: { name: r.investigator, version: r.investigatorVersion },
+  evidenceDigest: r.evidenceDigest,
+  evidence: r.evidence,
+  report: r.report,
+  requestedById: r.requestedById,
+  createdAt: r.createdAt.toISOString(),
+});
+
+/** List entries leave out the pack and the report body. */
+const investigationSummary = (r: InvestigationRunRecord) => ({
+  id: r.id,
+  incidentId: r.incidentId,
+  incidentVersion: r.incidentVersion,
+  investigator: { name: r.investigator, version: r.investigatorVersion },
+  evidenceDigest: r.evidenceDigest,
+  summary: r.report.summary,
+  counts: {
+    evidenceItems: r.evidence.items.length,
+    findings: r.report.findings.length,
+    suggestedChecks: r.report.suggestedChecks.length,
+  },
+  requestedById: r.requestedById,
+  createdAt: r.createdAt.toISOString(),
+});
+
+/**
+ * Reads the incident's candidate evidence and selects the pack. Events a
+ * correlation cites but the bounded read missed (a very busy window) are
+ * looked up by ID, so the strongest evidence is never lost to the read limit.
+ */
+export async function buildEvidencePack(store: Store, incident: IncidentRecord): Promise<EvidencePack> {
+  const window = evidenceWindow(incident);
+  const rows = await store.listEvents(incident.workspaceId, {
+    repositoryIds: incident.repositoryIds,
+    occurredFrom: window.from,
+    ...(window.to === null ? {} : { occurredTo: window.to }),
+    limit: MAX_CANDIDATE_EVENTS + 1,
+  });
+  const candidatesTruncated = rows.length > MAX_CANDIDATE_EVENTS;
+  const candidates: EventRecord[] = rows.slice(0, MAX_CANDIDATE_EVENTS);
+  const { correlations } = await correlateIncident(store, incident);
+
+  if (candidatesTruncated) {
+    const have = new Set(candidates.map((r) => r.event.id));
+    for (const c of correlations.slice(0, MAX_PACK_CORRELATIONS)) {
+      for (const id of c.evidenceIds) {
+        if (have.has(id)) continue;
+        const found = await store.findEvent(incident.workspaceId, id);
+        if (found !== null) candidates.push(found);
+        have.add(id);
+      }
+    }
+  }
+
+  return selectEvidence({
+    incident: {
+      id: incident.id,
+      version: incident.version,
+      severity: incident.severity,
+      status: incident.status,
+      startedAt: incident.startedAt.toISOString(),
+      evidenceWindow: { from: window.from.toISOString(), to: window.to?.toISOString() ?? null },
+    },
+    candidates,
+    candidatesTruncated,
+    correlations,
+  });
+}
+
+export function registerInvestigationRoutes(
+  app: FastifyInstance,
+  store: Store,
+  investigators: Record<"mock", Investigator> = { mock: new MockInvestigator() },
+): void {
+  const base = "/v1/workspaces/:workspaceId/incidents/:incidentId/investigations";
+
+  async function loadIncident(workspaceId: string, incidentId: string) {
+    const incident = looksLikeId("inc", incidentId) ? await store.findIncident(workspaceId, incidentId) : null;
+    if (incident === null) throw incidentNotFound();
+    return incident;
+  }
+
+  // Runs an investigator over a bounded evidence pack and stores the result.
+  // The same incident version and the same evidence give back the stored run
+  // (200, `reused: true`) instead of a second report.
+  app.post<{ Params: IncidentParams }>(base, async (request, reply) => {
+    const { workspaceId, incidentId } = request.params;
+    const { user } = await requireMembership(request, store, workspaceId, "maintainer");
+    const body = parseBody(CreateInvestigationBody, request.body);
+    const incident = await loadIncident(workspaceId, incidentId);
+
+    const investigator = investigators[body.investigator];
+    const evidence = await buildEvidencePack(store, incident);
+    const digest = evidenceDigest(evidence);
+    const result = await store.createInvestigationRun({
+      id: newId("inv"),
+      workspaceId,
+      incidentId,
+      incidentVersion: incident.version,
+      investigator: investigator.name,
+      investigatorVersion: investigator.version,
+      evidenceDigest: digest,
+      evidence,
+      report: await investigator.investigate(evidence),
+      requestedById: user.id,
+    });
+    if (result.outcome === "incident_not_found") throw incidentNotFound();
+    reply.code(result.outcome === "created" ? 201 : 200);
+    return { data: investigationView(result.run), reused: result.outcome === "existing" };
+  });
+
+  app.get<{ Params: IncidentParams }>(base, async (request) => {
+    const { workspaceId, incidentId } = request.params;
+    await requireMembership(request, store, workspaceId, "viewer");
+    await loadIncident(workspaceId, incidentId);
+    const parsed = ListInvestigationsQuery.safeParse(request.query ?? {});
+    if (!parsed.success) {
+      throw invalidRequest(parsed.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })));
+    }
+    const runs = await store.listInvestigationRuns(workspaceId, incidentId, parsed.data.limit);
+    return { data: runs.map(investigationSummary) };
+  });
+
+  app.get<{ Params: RunParams }>(`${base}/:runId`, async (request) => {
+    const { workspaceId, incidentId, runId } = request.params;
+    await requireMembership(request, store, workspaceId, "viewer");
+    await loadIncident(workspaceId, incidentId);
+    const run = looksLikeId("inv", runId) ? await store.findInvestigationRun(workspaceId, incidentId, runId) : null;
+    if (run === null) throw investigationNotFound();
+    return { data: investigationView(run) };
+  });
+}

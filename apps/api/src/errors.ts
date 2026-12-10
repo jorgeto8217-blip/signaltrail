@@ -90,3 +90,6 @@ export const staleVersion = (current: unknown) =>
 
 export const invalidTransition = (from: string, to: string, allowed: readonly string[]) =>
   new HttpError(409, "invalid_transition", `An incident cannot move from ${from} to ${to}.`, { from, to, allowed });
+
+export const investigationNotFound = () =>
+  new HttpError(404, "investigation_not_found", "Investigation run not found.");

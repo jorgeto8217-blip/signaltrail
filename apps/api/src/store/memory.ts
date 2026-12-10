@@ -13,6 +13,9 @@ import {
   type DeliveryRecord,
   type EventQuery,
   type CreateIncidentResult,
+  type CreateInvestigationRunResult,
+  type InvestigationRunRecord,
+  type NewInvestigationRun,
   type EventRecord,
   type IncidentQuery,
   type IncidentRecord,
@@ -45,6 +48,7 @@ export class MemoryStore implements Store {
   private readonly payloads = new Map<string, Buffer>(); // delivery record ID → payload
   private readonly claimed = new Set<string>(); // delivery record IDs being processed
   private readonly incidents = new Map<string, IncidentRecord>(); // "<ws>:<incident id>"
+  private readonly investigations: InvestigationRunRecord[] = [];
   private clock = 0;
 
   /** Test helper: a user plus one API token hash. */
@@ -260,6 +264,38 @@ export class MemoryStore implements Store {
     };
     this.incidents.set(key, updated);
     return { outcome: "updated", incident: structuredClone(updated) };
+  }
+
+  async createInvestigationRun(input: NewInvestigationRun): Promise<CreateInvestigationRunResult> {
+    if (!this.incidents.has(`${input.workspaceId}:${input.incidentId}`)) return { outcome: "incident_not_found" };
+    const existing = this.investigations.find(
+      (r) =>
+        r.workspaceId === input.workspaceId &&
+        r.incidentId === input.incidentId &&
+        r.incidentVersion === input.incidentVersion &&
+        r.investigator === input.investigator &&
+        r.investigatorVersion === input.investigatorVersion &&
+        r.evidenceDigest === input.evidenceDigest,
+    );
+    if (existing !== undefined) return { outcome: "existing", run: structuredClone(existing) };
+    const run: InvestigationRunRecord = { ...structuredClone(input), createdAt: this.now() };
+    this.investigations.push(run);
+    return { outcome: "created", run: structuredClone(run) };
+  }
+
+  async listInvestigationRuns(workspaceId: string, incidentId: string, limit: number) {
+    return this.investigations
+      .filter((r) => r.workspaceId === workspaceId && r.incidentId === incidentId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+      .slice(0, limit)
+      .map((r) => structuredClone(r));
+  }
+
+  async findInvestigationRun(workspaceId: string, incidentId: string, runId: string) {
+    const run = this.investigations.find(
+      (r) => r.workspaceId === workspaceId && r.incidentId === incidentId && r.id === runId,
+    );
+    return run === undefined ? null : structuredClone(run);
   }
 
   async insertEvent(input: { event: NormalizedEvent; repositoryId: string; fingerprint: string }): Promise<InsertEventResult> {

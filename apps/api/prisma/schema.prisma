@@ -29,6 +29,7 @@ model User {
   apiTokens   ApiToken[]
   connectedRepositories RepositoryConnection[]
   createdIncidents      Incident[]
+  investigationRuns     InvestigationRun[]
 
   @@map("users")
 }
@@ -56,6 +57,7 @@ model Workspace {
   events       NormalizedEvent[]
   deliveries   WebhookDelivery[]
   incidents    Incident[]
+  investigationRuns InvestigationRun[]
 
   @@map("workspaces")
 }
@@ -192,6 +194,7 @@ model Incident {
   workspace       Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   createdBy       User                 @relation(fields: [createdById], references: [id])
   repositories    IncidentRepository[]
+  investigations  InvestigationRun[]
 
   @@unique([workspaceId, id])
   @@index([workspaceId, startedAt, id])
@@ -210,4 +213,28 @@ model IncidentRepository {
   @@id([workspaceId, incidentId, repositoryId])
   @@index([workspaceId, repositoryId])
   @@map("incident_repositories")
+}
+
+/// One investigator run over a bounded evidence pack of an incident. Rows are
+/// append-only (trigger); a repeat with the same incident version,
+/// investigator and evidence digest reuses the stored run.
+model InvestigationRun {
+  id                  String    @id
+  workspaceId         String    @map("workspace_id")
+  incidentId          String    @map("incident_id")
+  incidentVersion     Int       @map("incident_version")
+  investigator        String
+  investigatorVersion Int       @map("investigator_version")
+  evidenceDigest      String    @map("evidence_digest")
+  evidence            Json
+  report              Json
+  requestedById       String    @map("requested_by_id")
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  workspace           Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  incident            Incident  @relation(fields: [workspaceId, incidentId], references: [workspaceId, id], onDelete: Cascade)
+  requestedBy         User      @relation(fields: [requestedById], references: [id])
+
+  @@unique([workspaceId, incidentId, incidentVersion, investigator, investigatorVersion, evidenceDigest])
+  @@index([workspaceId, incidentId, createdAt, id])
+  @@map("investigation_runs")
 }

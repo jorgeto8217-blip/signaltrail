@@ -1,6 +1,8 @@
 import type { EventKind, NormalizedEvent } from "@signaltrail/contracts";
 import type { WorkspaceRole } from "../auth/roles.js";
 import type { EventCursor } from "../events/canonical.js";
+import type { EvidencePack } from "../investigator/evidence.js";
+import type { InvestigationReport } from "../investigator/mock.js";
 import type { IncidentChanges, IncidentSeverity, IncidentState, IncidentStatus } from "../incidents/lifecycle.js";
 
 export interface UserRecord {
@@ -250,6 +252,35 @@ export type UpdateIncidentResult =
   | { outcome: "invalid_transition"; incident: IncidentRecord; from: IncidentStatus; to: IncidentStatus }
   | { outcome: "not_found" | "unknown_repository" };
 
+/** One investigator run over an incident's evidence pack. Append-only. */
+export interface InvestigationRunRecord {
+  id: string;
+  workspaceId: string;
+  incidentId: string;
+  /** The incident version the evidence was selected for. */
+  incidentVersion: number;
+  investigator: string;
+  investigatorVersion: number;
+  /** SHA-256 (hex) of the evidence pack's canonical JSON. */
+  evidenceDigest: string;
+  evidence: EvidencePack;
+  report: InvestigationReport;
+  requestedById: string;
+  createdAt: Date;
+}
+
+export type NewInvestigationRun = Omit<InvestigationRunRecord, "createdAt">;
+
+/**
+ * - created:  stored now
+ * - existing: a run with the same incident version, investigator (+ version)
+ *             and evidence digest was already stored; that run is returned
+ * - incident_not_found: the incident is not in this workspace
+ */
+export type CreateInvestigationRunResult =
+  | { outcome: "created" | "existing"; run: InvestigationRunRecord }
+  | { outcome: "incident_not_found" };
+
 export type RoleChangeResult = "updated" | "not_member" | "last_owner";
 export type RemoveMemberResult = "removed" | "not_member" | "last_owner";
 
@@ -303,6 +334,15 @@ export interface Store {
     incidentId: string,
     input: { expectedVersion: number; changes: IncidentChanges; now: Date },
   ): Promise<UpdateIncidentResult>;
+
+  /**
+   * Stores a run once per (incident, incident version, investigator, version,
+   * evidence digest); a repeat returns the stored run, also under concurrency.
+   */
+  createInvestigationRun(input: NewInvestigationRun): Promise<CreateInvestigationRunResult>;
+  /** Newest first. */
+  listInvestigationRuns(workspaceId: string, incidentId: string, limit: number): Promise<InvestigationRunRecord[]>;
+  findInvestigationRun(workspaceId: string, incidentId: string, runId: string): Promise<InvestigationRunRecord | null>;
 
   /** Stores a canonical event once; `fingerprint` decides duplicate vs conflict. */
   insertEvent(input: { event: NormalizedEvent; repositoryId: string; fingerprint: string }): Promise<InsertEventResult>;

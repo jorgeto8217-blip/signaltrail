@@ -2,6 +2,7 @@ import Fastify, { type FastifyError } from "fastify";
 import { HttpError } from "./errors.js";
 import { registerEventRoutes } from "./routes/events.js";
 import { registerIncidentRoutes } from "./routes/incidents.js";
+import { registerInvestigationRoutes } from "./routes/investigations.js";
 import { registerRepositoryRoutes } from "./routes/repositories.js";
 import { registerWebhookRoutes } from "./routes/webhooks.js";
 import { registerWorkspaceRoutes } from "./routes/workspaces.js";
@@ -39,6 +40,7 @@ export function buildServer(options: ServerOptions) {
   registerRepositoryRoutes(app, options.store);
   registerEventRoutes(app, options.store);
   registerIncidentRoutes(app, options.store);
+  registerInvestigationRoutes(app, options.store);
   registerWebhookRoutes(app, options.store);
 
   return app;

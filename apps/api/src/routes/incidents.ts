@@ -21,15 +21,9 @@ import {
   allowedStatuses,
   evidenceWindow,
 } from "../incidents/lifecycle.js";
-import {
-  CORRELATION_CAVEAT,
-  EXACT_SHA_RULE,
-  commitKey,
-  correlateByExactSha,
-  deploymentCommits,
-  type SameCommitEvents,
-} from "../rules/exact-sha.js";
-import { TIME_WINDOW_RULE, correlateByTimeWindow } from "../rules/time-window.js";
+import { correlateIncident } from "../incidents/correlations.js";
+import { CORRELATION_CAVEAT, EXACT_SHA_RULE } from "../rules/exact-sha.js";
+import { TIME_WINDOW_RULE } from "../rules/time-window.js";
 import type { IncidentCursor, IncidentRecord, Store } from "../store/types.js";
 import { eventView } from "./events.js";
 import { parseBody } from "./validation.js";
@@ -88,13 +82,6 @@ const TimelineQuery = z
     repositoryId: repositoryId.optional(),
   })
   .strict();
-
-/** Deployment statuses read from one evidence window; more are reported as `truncated`. */
-export const MAX_CORRELATED_DEPLOYMENT_STATUSES = 500;
-/** Same-commit events read per (repository, commit); more are reported per correlation. */
-export const MAX_SAME_COMMIT_EVENTS = 200;
-/** Alerts the time-window rule reads per request. */
-export const MAX_CORRELATED_ALERTS = 500;
 
 type WsParams = { workspaceId: string };
 type IncidentParams = WsParams & { incidentId: string };
@@ -271,47 +258,14 @@ export function registerIncidentRoutes(app: FastifyInstance, store: Store): void
       }
 
       const window = evidenceWindow(incident);
-      const statuses = await store.listEvents(workspaceId, {
-        repositoryIds: incident.repositoryIds,
-        kind: "deployment.status",
-        occurredFrom: window.from,
-        ...(window.to === null ? {} : { occurredTo: window.to }),
-        limit: MAX_CORRELATED_DEPLOYMENT_STATUSES + 1,
-      });
-      const truncated = statuses.length > MAX_CORRELATED_DEPLOYMENT_STATUSES;
-      const deploymentStatuses = statuses.slice(0, MAX_CORRELATED_DEPLOYMENT_STATUSES);
-
-      const sameCommit = new Map<string, SameCommitEvents>();
-      for (const { repositoryId, commitSha } of deploymentCommits(deploymentStatuses)) {
-        const events = await store.listEvents(workspaceId, {
-          repositoryIds: [repositoryId],
-          commitSha,
-          limit: MAX_SAME_COMMIT_EVENTS + 1,
-        });
-        sameCommit.set(commitKey(repositoryId, commitSha), {
-          events: events.slice(0, MAX_SAME_COMMIT_EVENTS),
-          truncated: events.length > MAX_SAME_COMMIT_EVENTS,
-        });
-      }
-
-      const alertRows = await store.listEvents(workspaceId, {
-        repositoryIds: incident.repositoryIds,
-        kind: "alert.triggered",
-        occurredFrom: window.from,
-        ...(window.to === null ? {} : { occurredTo: window.to }),
-        limit: MAX_CORRELATED_ALERTS + 1,
-      });
-      const alerts = alertRows.slice(0, MAX_CORRELATED_ALERTS);
+      const { correlations, truncated } = await correlateIncident(store, incident);
 
       // Exact-commit matches first, then time-only associations: strongest first.
       return {
-        data: [
-          ...correlateByExactSha({ deploymentStatuses, sameCommit, window }),
-          ...correlateByTimeWindow({ deploymentStatuses, alerts, window, startedAt: incident.startedAt }),
-        ],
+        data: correlations,
         rules: [EXACT_SHA_RULE, TIME_WINDOW_RULE],
         caveat: CORRELATION_CAVEAT,
-        truncated: truncated || alertRows.length > MAX_CORRELATED_ALERTS,
+        truncated,
         incident: {
           id: incident.id,
           version: incident.version,

@@ -19,6 +19,9 @@ import {
   type DeliveryRecord,
   type EventQuery,
   type CreateIncidentResult,
+  type CreateInvestigationRunResult,
+  type InvestigationRunRecord,
+  type NewInvestigationRun,
   type EventRecord,
   type IncidentQuery,
   type IncidentRecord,
@@ -194,6 +197,36 @@ async function selectIncident(
     ${lock ? Prisma.sql`FOR UPDATE` : Prisma.empty}`;
   const [row] = rows;
   return row === undefined ? null : toIncidentRecord(row);
+}
+
+interface InvestigationRunRow {
+  id: string;
+  workspace_id: string;
+  incident_id: string;
+  incident_version: number;
+  investigator: string;
+  investigator_version: number;
+  evidence_digest: string;
+  evidence: unknown;
+  report: unknown;
+  requested_by_id: string;
+  created_at: Date;
+}
+
+function toInvestigationRun(row: InvestigationRunRow): InvestigationRunRecord {
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    incidentId: row.incident_id,
+    incidentVersion: Number(row.incident_version),
+    investigator: row.investigator,
+    investigatorVersion: Number(row.investigator_version),
+    evidenceDigest: row.evidence_digest,
+    evidence: row.evidence as InvestigationRunRecord["evidence"],
+    report: row.report as InvestigationRunRecord["report"],
+    requestedById: row.requested_by_id,
+    createdAt: row.created_at,
+  };
 }
 
 function isUniqueViolation(error: unknown): boolean {
@@ -391,6 +424,51 @@ export class PrismaStore implements Store {
       if (isForeignKeyViolation(error)) return { outcome: "unknown_repository" };
       throw error;
     }
+  }
+
+  async createInvestigationRun(input: NewInvestigationRun): Promise<CreateInvestigationRunResult> {
+    try {
+      // ON CONFLICT on the natural key: concurrent identical requests store one row.
+      const inserted = await this.db.$queryRaw<InvestigationRunRow[]>`
+        INSERT INTO investigation_runs (id, workspace_id, incident_id, incident_version, investigator,
+          investigator_version, evidence_digest, evidence, report, requested_by_id)
+        VALUES (${input.id}, ${input.workspaceId}, ${input.incidentId}, ${input.incidentVersion}, ${input.investigator},
+          ${input.investigatorVersion}, ${input.evidenceDigest}, ${JSON.stringify(input.evidence)}::jsonb,
+          ${JSON.stringify(input.report)}::jsonb, ${input.requestedById})
+        ON CONFLICT (workspace_id, incident_id, incident_version, investigator, investigator_version, evidence_digest)
+        DO NOTHING
+        RETURNING *`;
+      if (inserted[0] !== undefined) return { outcome: "created", run: toInvestigationRun(inserted[0]) };
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2010" && /23503/.test(error.message)) {
+        return { outcome: "incident_not_found" };
+      }
+      if (isForeignKeyViolation(error)) return { outcome: "incident_not_found" };
+      throw error;
+    }
+    const rows = await this.db.$queryRaw<InvestigationRunRow[]>`
+      SELECT * FROM investigation_runs
+      WHERE workspace_id = ${input.workspaceId} AND incident_id = ${input.incidentId}
+        AND incident_version = ${input.incidentVersion} AND investigator = ${input.investigator}
+        AND investigator_version = ${input.investigatorVersion} AND evidence_digest = ${input.evidenceDigest}`;
+    if (rows[0] === undefined) throw new Error("investigation run vanished after a conflicting insert");
+    return { outcome: "existing", run: toInvestigationRun(rows[0]) };
+  }
+
+  async listInvestigationRuns(workspaceId: string, incidentId: string, limit: number) {
+    const rows = await this.db.$queryRaw<InvestigationRunRow[]>`
+      SELECT * FROM investigation_runs
+      WHERE workspace_id = ${workspaceId} AND incident_id = ${incidentId}
+      ORDER BY created_at DESC, id COLLATE "C" DESC
+      LIMIT ${limit}`;
+    return rows.map(toInvestigationRun);
+  }
+
+  async findInvestigationRun(workspaceId: string, incidentId: string, runId: string) {
+    const rows = await this.db.$queryRaw<InvestigationRunRow[]>`
+      SELECT * FROM investigation_runs
+      WHERE workspace_id = ${workspaceId} AND incident_id = ${incidentId} AND id = ${runId}`;
+    return rows[0] === undefined ? null : toInvestigationRun(rows[0]);
   }
 
   async findIncident(workspaceId: string, incidentId: string) {
