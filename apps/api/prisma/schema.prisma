@@ -31,6 +31,7 @@ model User {
   createdIncidents      Incident[]
   investigationRuns     InvestigationRun[]
   reviewDecisions       ReviewDecision[]
+  auditEntries          AuditEntry[]
 
   @@map("users")
 }
@@ -60,6 +61,7 @@ model Workspace {
   incidents    Incident[]
   investigationRuns InvestigationRun[]
   reviewDecisions   ReviewDecision[]
+  auditEntries      AuditEntry[]
 
   @@map("workspaces")
 }
@@ -197,6 +199,7 @@ model Incident {
   createdBy       User                 @relation(fields: [createdById], references: [id])
   repositories    IncidentRepository[]
   investigations  InvestigationRun[]
+  auditEntries    AuditEntry[]
 
   @@unique([workspaceId, id])
   @@index([workspaceId, startedAt, id])
@@ -262,4 +265,24 @@ model ReviewDecision {
 
   @@unique([workspaceId, investigationRunId, checkId])
   @@map("review_decisions")
+}
+
+/// An incident's review history: investigation runs requested, decisions on
+/// suggested checks and refused review attempts. Append-only.
+model AuditEntry {
+  id                 String    @id
+  workspaceId        String    @map("workspace_id")
+  incidentId         String    @map("incident_id")
+  action             String
+  actorId            String    @map("actor_id")
+  investigationRunId String?   @map("investigation_run_id")
+  checkId            String?   @map("check_id")
+  details            Json
+  occurredAt         DateTime  @default(now()) @map("occurred_at") @db.Timestamptz(3)
+  workspace          Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  incident           Incident  @relation(fields: [workspaceId, incidentId], references: [workspaceId, id], onDelete: Cascade)
+  actor              User      @relation(fields: [actorId], references: [id])
+
+  @@index([workspaceId, incidentId, occurredAt, id])
+  @@map("audit_entries")
 }

@@ -316,6 +316,42 @@ export type RecordReviewDecisionResult =
   | { outcome: "outdated"; runIncidentVersion: number; currentIncidentVersion: number }
   | { outcome: "not_found" };
 
+export const AUDIT_ACTIONS = ["investigation.created", "review.accepted", "review.rejected", "review.refused"] as const;
+export type AuditAction = (typeof AUDIT_ACTIONS)[number];
+
+/**
+ * One entry of an incident's review history. Append-only: written in the same
+ * transaction as the run or decision it records (refusals on their own), never
+ * changed.
+ */
+export interface AuditEntryRecord {
+  id: string;
+  workspaceId: string;
+  incidentId: string;
+  action: AuditAction;
+  actorId: string;
+  investigationRunId: string | null;
+  checkId: string | null;
+  /** Action-specific facts (versions, decision, note, refusal reason); never secrets. */
+  details: Record<string, unknown>;
+  occurredAt: Date;
+}
+
+export type NewAuditEntry = Omit<AuditEntryRecord, "occurredAt">;
+
+export interface AuditCursor {
+  occurredAt: string;
+  id: string;
+}
+
+export interface AuditQuery {
+  /** Entries strictly older than this one (newest-first paging). */
+  before?: AuditCursor;
+  limit: number;
+  action?: AuditAction;
+  investigationRunId?: string;
+}
+
 export type RoleChangeResult = "updated" | "not_member" | "last_owner";
 export type RemoveMemberResult = "removed" | "not_member" | "last_owner";
 
@@ -373,8 +409,9 @@ export interface Store {
   /**
    * Stores a run once per (incident, incident version, investigator, version,
    * evidence digest); a repeat returns the stored run, also under concurrency.
+   * `audit` is appended in the same transaction, only when a run is stored.
    */
-  createInvestigationRun(input: NewInvestigationRun): Promise<CreateInvestigationRunResult>;
+  createInvestigationRun(input: NewInvestigationRun, audit: NewAuditEntry): Promise<CreateInvestigationRunResult>;
   /** Newest first. */
   listInvestigationRuns(workspaceId: string, incidentId: string, limit: number): Promise<InvestigationRunRecord[]>;
   findInvestigationRun(workspaceId: string, incidentId: string, runId: string): Promise<InvestigationRunRecord | null>;
@@ -383,10 +420,16 @@ export interface Store {
    * Records the first decision on a check. The incident row is share-locked
    * while the run's incident version is compared, so an incident update cannot
    * slip between the check and the insert; concurrent decisions store one row.
+   * `audit` is appended in the same transaction, only when a decision is stored.
    */
-  recordReviewDecision(input: NewReviewDecision): Promise<RecordReviewDecisionResult>;
+  recordReviewDecision(input: NewReviewDecision, audit: NewAuditEntry): Promise<RecordReviewDecisionResult>;
   /** A run's decisions in the order they were made. */
   listReviewDecisions(workspaceId: string, investigationRunId: string): Promise<ReviewDecisionRecord[]>;
+
+  /** Appends an entry on its own (refused review attempts). */
+  appendAuditEntry(entry: NewAuditEntry): Promise<AuditEntryRecord>;
+  /** An incident's audit entries, newest first. */
+  listAuditEntries(workspaceId: string, incidentId: string, query: AuditQuery): Promise<AuditEntryRecord[]>;
 
   /** Stores a canonical event once; `fingerprint` decides duplicate vs conflict. */
   insertEvent(input: { event: NormalizedEvent; repositoryId: string; fingerprint: string }): Promise<InsertEventResult>;

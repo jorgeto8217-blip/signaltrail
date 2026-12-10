@@ -7,7 +7,7 @@ const ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
  * characters (100 bits). Matches the `<prefix>_[a-z0-9_]+` shape the event
  * contract expects for workspace IDs.
  */
-export function newId(prefix: "ws" | "usr" | "tok" | "repo" | "dlv" | "inc" | "inv" | "rvw"): string {
+export function newId(prefix: "ws" | "usr" | "tok" | "repo" | "dlv" | "inc" | "inv" | "rvw" | "aud"): string {
   const bytes = randomBytes(20);
   let out = "";
   for (const byte of bytes) out += ALPHABET[byte & 31];

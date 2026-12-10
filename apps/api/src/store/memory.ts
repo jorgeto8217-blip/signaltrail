@@ -13,6 +13,9 @@ import {
   type DeliveryRecord,
   type EventQuery,
   type CreateIncidentResult,
+  type AuditEntryRecord,
+  type AuditQuery,
+  type NewAuditEntry,
   type CreateInvestigationRunResult,
   type NewReviewDecision,
   type RecordReviewDecisionResult,
@@ -53,6 +56,7 @@ export class MemoryStore implements Store {
   private readonly incidents = new Map<string, IncidentRecord>(); // "<ws>:<incident id>"
   private readonly investigations: InvestigationRunRecord[] = [];
   private readonly reviews: ReviewDecisionRecord[] = [];
+  private readonly audit: AuditEntryRecord[] = [];
   private clock = 0;
 
   /** Test helper: a user plus one API token hash. */
@@ -270,7 +274,7 @@ export class MemoryStore implements Store {
     return { outcome: "updated", incident: structuredClone(updated) };
   }
 
-  async createInvestigationRun(input: NewInvestigationRun): Promise<CreateInvestigationRunResult> {
+  async createInvestigationRun(input: NewInvestigationRun, audit: NewAuditEntry): Promise<CreateInvestigationRunResult> {
     if (!this.incidents.has(`${input.workspaceId}:${input.incidentId}`)) return { outcome: "incident_not_found" };
     const existing = this.investigations.find(
       (r) =>
@@ -284,6 +288,7 @@ export class MemoryStore implements Store {
     if (existing !== undefined) return { outcome: "existing", run: structuredClone(existing) };
     const run: InvestigationRunRecord = { ...structuredClone(input), createdAt: this.now() };
     this.investigations.push(run);
+    this.audit.push({ ...structuredClone(audit), occurredAt: run.createdAt });
     return { outcome: "created", run: structuredClone(run) };
   }
 
@@ -302,7 +307,7 @@ export class MemoryStore implements Store {
     return run === undefined ? null : structuredClone(run);
   }
 
-  async recordReviewDecision(input: NewReviewDecision): Promise<RecordReviewDecisionResult> {
+  async recordReviewDecision(input: NewReviewDecision, audit: NewAuditEntry): Promise<RecordReviewDecisionResult> {
     const run = this.investigations.find(
       (r) => r.workspaceId === input.workspaceId && r.incidentId === input.incidentId && r.id === input.investigationRunId,
     );
@@ -322,6 +327,7 @@ export class MemoryStore implements Store {
       decidedAt: this.now(),
     };
     this.reviews.push(decision);
+    this.audit.push({ ...structuredClone(audit), occurredAt: decision.decidedAt });
     return { outcome: "created", decision: structuredClone(decision) };
   }
 
@@ -329,6 +335,31 @@ export class MemoryStore implements Store {
     return this.reviews
       .filter((d) => d.workspaceId === workspaceId && d.investigationRunId === investigationRunId)
       .map((d) => structuredClone(d));
+  }
+
+  async appendAuditEntry(entry: NewAuditEntry) {
+    const stored: AuditEntryRecord = { ...structuredClone(entry), occurredAt: this.now() };
+    this.audit.push(stored);
+    return structuredClone(stored);
+  }
+
+  async listAuditEntries(workspaceId: string, incidentId: string, query: AuditQuery) {
+    const newerFirst = (a: AuditEntryRecord, b: AuditEntryRecord) =>
+      b.occurredAt.getTime() - a.occurredAt.getTime() || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+    const { before } = query;
+    return this.audit
+      .filter(
+        (e) =>
+          e.workspaceId === workspaceId &&
+          e.incidentId === incidentId &&
+          (query.action === undefined || e.action === query.action) &&
+          (query.investigationRunId === undefined || e.investigationRunId === query.investigationRunId) &&
+          (before === undefined ||
+            newerFirst(e, { ...e, occurredAt: new Date(before.occurredAt), id: before.id }) > 0),
+      )
+      .sort(newerFirst)
+      .slice(0, query.limit)
+      .map((e) => structuredClone(e));
   }
 
   async insertEvent(input: { event: NormalizedEvent; repositoryId: string; fingerprint: string }): Promise<InsertEventResult> {

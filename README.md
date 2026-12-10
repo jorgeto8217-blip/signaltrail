@@ -71,7 +71,7 @@ flowchart LR
 | Week 1 | **W01-01 + CI** — Bootstrap TypeScript workspace with Compose stack, add synthetic event fixtures and contract test | ✅ Done |
 | Week 2 | **Storage & webhooks** — Add workspaces, memberships and repositories, store events, verify webhook signatures, deduplicate deliveries, normalize events in a worker | ✅ Done |
 | Week 3 | **Incidents & rules** — Add incident API, paginate incident timelines, add evidence view, match deploys by exact SHA, add time-window rules with provenance | ✅ Done |
-| Week 4 | **Investigator & review** — Add mock investigator with bounded evidence, validate citations, add review decisions and permissions, record review history | Planned |
+| Week 4 | **Investigator & review** — Add mock investigator with bounded evidence, validate citations, add review decisions and permissions, record review history | ✅ Done |
 | Week 5 | **Search & reliability** — Add incident search, add outbox with bounded retries, recover failed jobs | Planned |
 | Week 6 | **Release** — Add traces and ingest metrics, add benchmarks and tenant-isolation tests, package containers and write runbooks, add end-to-end tests, demo assets and release notes | Planned |
 
@@ -112,6 +112,7 @@ The API authenticates with `Authorization: Bearer <token>`. Workspace roles are 
 | `GET …/incidents/:incidentId/investigations` (newest first, `limit` ≤ 50, summary and counts) · `GET …/investigations/:runId` (evidence pack, digest, report and the review state of its suggested checks) | viewer |
 | `POST …/investigations/:runId/checks/:checkId/decision` (`{decision: "accepted" \| "rejected", note}`; a rejection needs a note, ≤ 1,000 characters; one decision per check and it is final: the same decision by the same person again → 200 `replayed: true`, anything else → 409 `check_already_reviewed` with the recorded decision; only runs made for the incident's current version can be reviewed, else 409 `investigation_outdated`; accepting records that a person will do the check — SignalTrail runs nothing) | maintainer |
 | `GET …/investigations/:runId/reviews` (each suggested check with its decision or `null` while pending, who decided and when, counts) | viewer |
+| `GET …/incidents/:incidentId/audit` (the incident's review history, newest first: `investigation.created` with the incident version, investigator, evidence digest and suggested checks; `review.accepted` / `review.rejected` with the decision ID and note, written in the same transaction as the run or decision; `review.refused` for an attempt refused as `check_already_reviewed` or `investigation_outdated`, with what was attempted — replays and invalid requests add nothing; `limit` ≤ 100, `cursor`, `action`, `investigationRunId`; entries are append-only in the database) | viewer |
 | `POST …/incidents`, `PATCH …/incidents/:incidentId` (body carries the `version` you read) | maintainer |
 | `POST …/members`, `PATCH/DELETE …/members/:userId` | owner |
 

@@ -20,6 +20,9 @@ import {
   type EventQuery,
   type CreateIncidentResult,
   type CreateInvestigationRunResult,
+  type AuditEntryRecord,
+  type AuditQuery,
+  type NewAuditEntry,
   type NewReviewDecision,
   type RecordReviewDecisionResult,
   type ReviewDecisionRecord,
@@ -260,6 +263,41 @@ function toReviewDecision(row: ReviewDecisionRow): ReviewDecisionRecord {
   };
 }
 
+interface AuditEntryRow {
+  id: string;
+  workspace_id: string;
+  incident_id: string;
+  action: string;
+  actor_id: string;
+  investigation_run_id: string | null;
+  check_id: string | null;
+  details: Record<string, unknown>;
+  occurred_at: Date;
+}
+
+function toAuditEntry(row: AuditEntryRow): AuditEntryRecord {
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    incidentId: row.incident_id,
+    action: row.action as AuditEntryRecord["action"],
+    actorId: row.actor_id,
+    investigationRunId: row.investigation_run_id,
+    checkId: row.check_id,
+    details: row.details,
+    occurredAt: row.occurred_at,
+  };
+}
+
+async function insertAuditEntry(db: Prisma.TransactionClient | PrismaClient, e: NewAuditEntry): Promise<AuditEntryRecord> {
+  const rows = await db.$queryRaw<AuditEntryRow[]>`
+    INSERT INTO audit_entries (id, workspace_id, incident_id, action, actor_id, investigation_run_id, check_id, details)
+    VALUES (${e.id}, ${e.workspaceId}, ${e.incidentId}, ${e.action}, ${e.actorId}, ${e.investigationRunId}, ${e.checkId},
+      ${JSON.stringify(e.details)}::jsonb)
+    RETURNING *`;
+  return toAuditEntry(rows[0]!);
+}
+
 function isUniqueViolation(error: unknown): boolean {
   return error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
 }
@@ -457,19 +495,25 @@ export class PrismaStore implements Store {
     }
   }
 
-  async createInvestigationRun(input: NewInvestigationRun): Promise<CreateInvestigationRunResult> {
+  async createInvestigationRun(input: NewInvestigationRun, audit: NewAuditEntry): Promise<CreateInvestigationRunResult> {
     try {
-      // ON CONFLICT on the natural key: concurrent identical requests store one row.
-      const inserted = await this.db.$queryRaw<InvestigationRunRow[]>`
-        INSERT INTO investigation_runs (id, workspace_id, incident_id, incident_version, investigator,
-          investigator_version, evidence_digest, evidence, report, requested_by_id)
-        VALUES (${input.id}, ${input.workspaceId}, ${input.incidentId}, ${input.incidentVersion}, ${input.investigator},
-          ${input.investigatorVersion}, ${input.evidenceDigest}, ${JSON.stringify(input.evidence)}::jsonb,
-          ${JSON.stringify(input.report)}::jsonb, ${input.requestedById})
-        ON CONFLICT (workspace_id, incident_id, incident_version, investigator, investigator_version, evidence_digest)
-        DO NOTHING
-        RETURNING *`;
-      if (inserted[0] !== undefined) return { outcome: "created", run: toInvestigationRun(inserted[0]) };
+      // ON CONFLICT on the natural key: concurrent identical requests store one
+      // row. The audit entry is written in the same transaction, only for a new run.
+      const created = await this.db.$transaction(async (tx) => {
+        const inserted = await tx.$queryRaw<InvestigationRunRow[]>`
+          INSERT INTO investigation_runs (id, workspace_id, incident_id, incident_version, investigator,
+            investigator_version, evidence_digest, evidence, report, requested_by_id)
+          VALUES (${input.id}, ${input.workspaceId}, ${input.incidentId}, ${input.incidentVersion}, ${input.investigator},
+            ${input.investigatorVersion}, ${input.evidenceDigest}, ${JSON.stringify(input.evidence)}::jsonb,
+            ${JSON.stringify(input.report)}::jsonb, ${input.requestedById})
+          ON CONFLICT (workspace_id, incident_id, incident_version, investigator, investigator_version, evidence_digest)
+          DO NOTHING
+          RETURNING *`;
+        if (inserted[0] === undefined) return null;
+        await insertAuditEntry(tx, audit);
+        return toInvestigationRun(inserted[0]);
+      });
+      if (created !== null) return { outcome: "created", run: created };
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2010" && /23503/.test(error.message)) {
         return { outcome: "incident_not_found" };
@@ -502,7 +546,7 @@ export class PrismaStore implements Store {
     return rows[0] === undefined ? null : toInvestigationRun(rows[0]);
   }
 
-  async recordReviewDecision(input: NewReviewDecision): Promise<RecordReviewDecisionResult> {
+  async recordReviewDecision(input: NewReviewDecision, audit: NewAuditEntry): Promise<RecordReviewDecisionResult> {
     return this.db.$transaction(async (tx): Promise<RecordReviewDecisionResult> => {
       // FOR SHARE: incident updates take FOR UPDATE, so the version cannot
       // move between this read and the insert.
@@ -539,7 +583,10 @@ export class PrismaStore implements Store {
           ${input.decision}, ${input.note}, ${runVersion}, ${input.decidedById})
         ON CONFLICT (workspace_id, investigation_run_id, check_id) DO NOTHING
         RETURNING *`;
-      if (inserted[0] !== undefined) return { outcome: "created", decision: toReviewDecision(inserted[0]) };
+      if (inserted[0] !== undefined) {
+        await insertAuditEntry(tx, audit);
+        return { outcome: "created", decision: toReviewDecision(inserted[0]) };
+      }
       const winner = await existing();
       if (winner === null) throw new Error("review decision vanished after a conflicting insert");
       return { outcome: "existing", decision: winner };
@@ -552,6 +599,26 @@ export class PrismaStore implements Store {
       WHERE workspace_id = ${workspaceId} AND investigation_run_id = ${investigationRunId}
       ORDER BY decided_at, id COLLATE "C"`;
     return rows.map(toReviewDecision);
+  }
+
+  async appendAuditEntry(entry: NewAuditEntry) {
+    return insertAuditEntry(this.db, entry);
+  }
+
+  async listAuditEntries(workspaceId: string, incidentId: string, query: AuditQuery) {
+    const filters = [Prisma.sql`workspace_id = ${workspaceId}`, Prisma.sql`incident_id = ${incidentId}`];
+    if (query.action !== undefined) filters.push(Prisma.sql`action = ${query.action}`);
+    if (query.investigationRunId !== undefined) filters.push(Prisma.sql`investigation_run_id = ${query.investigationRunId}`);
+    const { before } = query;
+    if (before !== undefined) {
+      filters.push(Prisma.sql`(occurred_at, id COLLATE "C") < (${new Date(before.occurredAt)}::timestamptz, ${before.id})`);
+    }
+    const rows = await this.db.$queryRaw<AuditEntryRow[]>`
+      SELECT * FROM audit_entries
+      WHERE ${Prisma.join(filters, " AND ")}
+      ORDER BY occurred_at DESC, id COLLATE "C" DESC
+      LIMIT ${query.limit}`;
+    return rows.map(toAuditEntry);
   }
 
   async findIncident(workspaceId: string, incidentId: string) {
