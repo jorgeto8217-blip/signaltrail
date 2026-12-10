@@ -14,6 +14,9 @@ import {
   type EventQuery,
   type CreateIncidentResult,
   type CreateInvestigationRunResult,
+  type NewReviewDecision,
+  type RecordReviewDecisionResult,
+  type ReviewDecisionRecord,
   type InvestigationRunRecord,
   type NewInvestigationRun,
   type EventRecord,
@@ -49,6 +52,7 @@ export class MemoryStore implements Store {
   private readonly claimed = new Set<string>(); // delivery record IDs being processed
   private readonly incidents = new Map<string, IncidentRecord>(); // "<ws>:<incident id>"
   private readonly investigations: InvestigationRunRecord[] = [];
+  private readonly reviews: ReviewDecisionRecord[] = [];
   private clock = 0;
 
   /** Test helper: a user plus one API token hash. */
@@ -296,6 +300,35 @@ export class MemoryStore implements Store {
       (r) => r.workspaceId === workspaceId && r.incidentId === incidentId && r.id === runId,
     );
     return run === undefined ? null : structuredClone(run);
+  }
+
+  async recordReviewDecision(input: NewReviewDecision): Promise<RecordReviewDecisionResult> {
+    const run = this.investigations.find(
+      (r) => r.workspaceId === input.workspaceId && r.incidentId === input.incidentId && r.id === input.investigationRunId,
+    );
+    const incident = this.incidents.get(`${input.workspaceId}:${input.incidentId}`);
+    if (run === undefined || incident === undefined) return { outcome: "not_found" };
+    const existing = this.reviews.find(
+      (d) =>
+        d.workspaceId === input.workspaceId && d.investigationRunId === input.investigationRunId && d.checkId === input.checkId,
+    );
+    if (existing !== undefined) return { outcome: "existing", decision: structuredClone(existing) };
+    if (incident.version !== run.incidentVersion) {
+      return { outcome: "outdated", runIncidentVersion: run.incidentVersion, currentIncidentVersion: incident.version };
+    }
+    const decision: ReviewDecisionRecord = {
+      ...structuredClone(input),
+      incidentVersion: run.incidentVersion,
+      decidedAt: this.now(),
+    };
+    this.reviews.push(decision);
+    return { outcome: "created", decision: structuredClone(decision) };
+  }
+
+  async listReviewDecisions(workspaceId: string, investigationRunId: string) {
+    return this.reviews
+      .filter((d) => d.workspaceId === workspaceId && d.investigationRunId === investigationRunId)
+      .map((d) => structuredClone(d));
   }
 
   async insertEvent(input: { event: NormalizedEvent; repositoryId: string; fingerprint: string }): Promise<InsertEventResult> {

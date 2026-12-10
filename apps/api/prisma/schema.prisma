@@ -30,6 +30,7 @@ model User {
   connectedRepositories RepositoryConnection[]
   createdIncidents      Incident[]
   investigationRuns     InvestigationRun[]
+  reviewDecisions       ReviewDecision[]
 
   @@map("users")
 }
@@ -58,6 +59,7 @@ model Workspace {
   deliveries   WebhookDelivery[]
   incidents    Incident[]
   investigationRuns InvestigationRun[]
+  reviewDecisions   ReviewDecision[]
 
   @@map("workspaces")
 }
@@ -233,8 +235,31 @@ model InvestigationRun {
   workspace           Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   incident            Incident  @relation(fields: [workspaceId, incidentId], references: [workspaceId, id], onDelete: Cascade)
   requestedBy         User      @relation(fields: [requestedById], references: [id])
+  reviewDecisions     ReviewDecision[]
 
+  @@unique([workspaceId, incidentId, id])
   @@unique([workspaceId, incidentId, incidentVersion, investigator, investigatorVersion, evidenceDigest])
   @@index([workspaceId, incidentId, createdAt, id])
   @@map("investigation_runs")
+}
+
+/// A maintainer's decision on one suggested check of an investigation run.
+/// One decision per check; rows are never changed.
+model ReviewDecision {
+  id                 String           @id
+  workspaceId        String           @map("workspace_id")
+  incidentId         String           @map("incident_id")
+  investigationRunId String           @map("investigation_run_id")
+  checkId            String           @map("check_id")
+  decision           String
+  note               String?
+  incidentVersion    Int              @map("incident_version")
+  decidedById        String           @map("decided_by_id")
+  decidedAt          DateTime         @default(now()) @map("decided_at") @db.Timestamptz(3)
+  workspace          Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  investigationRun   InvestigationRun @relation(fields: [workspaceId, incidentId, investigationRunId], references: [workspaceId, incidentId, id], onDelete: Cascade)
+  decidedBy          User             @relation(fields: [decidedById], references: [id])
+
+  @@unique([workspaceId, investigationRunId, checkId])
+  @@map("review_decisions")
 }

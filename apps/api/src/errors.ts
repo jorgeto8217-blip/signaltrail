@@ -110,3 +110,21 @@ export const invalidInvestigationReport = (details: {
     "The investigator returned a report that cites evidence outside this investigation or is malformed; it was not stored.",
     details,
   );
+
+export const checkNotFound = () =>
+  new HttpError(404, "check_not_found", "This investigation run has no suggested check with that ID.");
+
+/** The incident changed after the run; its checks must be reviewed on a new run. */
+export const investigationOutdated = (details: { runIncidentVersion: number; currentIncidentVersion: number }) =>
+  new HttpError(
+    409,
+    "investigation_outdated",
+    "The incident changed after this investigation ran; start a new investigation to review its checks.",
+    details,
+  );
+
+/** `details.current` is the decision already recorded; decisions are final. */
+export const checkAlreadyReviewed = (current: unknown) =>
+  new HttpError(409, "check_already_reviewed", "This check already has a different decision; decisions are final.", {
+    current,
+  });

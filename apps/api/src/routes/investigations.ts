@@ -1,7 +1,15 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { requireMembership } from "../auth/guard.js";
-import { incidentNotFound, invalidInvestigationReport, invalidRequest, investigationNotFound } from "../errors.js";
+import {
+  checkAlreadyReviewed,
+  checkNotFound,
+  incidentNotFound,
+  invalidInvestigationReport,
+  invalidRequest,
+  investigationNotFound,
+  investigationOutdated,
+} from "../errors.js";
 import { looksLikeId, newId } from "../ids.js";
 import { correlateIncident } from "../incidents/correlations.js";
 import { evidenceWindow } from "../incidents/lifecycle.js";
@@ -14,11 +22,63 @@ import {
   type EvidencePack,
 } from "../investigator/evidence.js";
 import { MockInvestigator, type Investigator } from "../investigator/mock.js";
-import type { EventRecord, IncidentRecord, InvestigationRunRecord, Store } from "../store/types.js";
+import {
+  REVIEW_DECISIONS,
+  type EventRecord,
+  type IncidentRecord,
+  type InvestigationRunRecord,
+  type ReviewDecisionRecord,
+  type Store,
+} from "../store/types.js";
 import { parseBody } from "./validation.js";
 
 type IncidentParams = { workspaceId: string; incidentId: string };
 type RunParams = IncidentParams & { runId: string };
+type CheckParams = RunParams & { checkId: string };
+
+export const MAX_REVIEW_NOTE_LENGTH = 1000;
+
+/** A rejection needs a note saying why; an acceptance may have one. */
+const ReviewDecisionBody = z
+  .object({
+    decision: z.enum(REVIEW_DECISIONS),
+    note: z
+      .string()
+      .trim()
+      .max(MAX_REVIEW_NOTE_LENGTH)
+      .optional()
+      .transform((v) => (v === undefined || v === "" ? null : v)),
+  })
+  .strict()
+  .refine((b) => b.decision !== "rejected" || b.note !== null, {
+    path: ["note"],
+    message: "A rejection needs a note saying why.",
+  });
+
+export const reviewDecisionView = (d: ReviewDecisionRecord) => ({
+  id: d.id,
+  investigationRunId: d.investigationRunId,
+  checkId: d.checkId,
+  decision: d.decision,
+  note: d.note,
+  incidentVersion: d.incidentVersion,
+  decidedById: d.decidedById,
+  decidedAt: d.decidedAt.toISOString(),
+});
+
+/** Each suggested check with its decision (null while pending), in report order. */
+function reviewState(run: InvestigationRunRecord, decisions: ReviewDecisionRecord[]) {
+  const byCheck = new Map(decisions.map((d) => [d.checkId, d]));
+  const checks = run.report.suggestedChecks.map((c) => {
+    const d = byCheck.get(c.id);
+    return { checkId: c.id, title: c.title, decision: d === undefined ? null : reviewDecisionView(d) };
+  });
+  const count = (v: string) => decisions.filter((d) => d.decision === v).length;
+  return {
+    checks,
+    counts: { pending: checks.length - decisions.length, accepted: count("accepted"), rejected: count("rejected") },
+  };
+}
 
 const CreateInvestigationBody = z.object({ investigator: z.enum(["mock"]).default("mock") }).strict();
 
@@ -175,6 +235,62 @@ export function registerInvestigationRoutes(
     await loadIncident(workspaceId, incidentId);
     const run = looksLikeId("inv", runId) ? await store.findInvestigationRun(workspaceId, incidentId, runId) : null;
     if (run === null) throw investigationNotFound();
-    return { data: investigationView(run) };
+    const decisions = await store.listReviewDecisions(workspaceId, run.id);
+    return { data: { ...investigationView(run), review: reviewState(run, decisions) } };
+  });
+
+  // The review state of a run's suggested checks.
+  app.get<{ Params: RunParams }>(`${base}/:runId/reviews`, async (request) => {
+    const { workspaceId, incidentId, runId } = request.params;
+    await requireMembership(request, store, workspaceId, "viewer");
+    await loadIncident(workspaceId, incidentId);
+    const run = looksLikeId("inv", runId) ? await store.findInvestigationRun(workspaceId, incidentId, runId) : null;
+    if (run === null) throw investigationNotFound();
+    const decisions = await store.listReviewDecisions(workspaceId, run.id);
+    return { data: { investigationRunId: run.id, incidentVersion: run.incidentVersion, ...reviewState(run, decisions) } };
+  });
+
+  // A maintainer accepts or rejects one suggested check. Accepting records
+  // that a person will carry the check out; SignalTrail itself runs nothing.
+  // Decisions are final: the same decision again is a replay (200), a
+  // different one is 409 `check_already_reviewed`. Only checks of a run made
+  // for the incident's current version can be reviewed.
+  app.post<{ Params: CheckParams }>(`${base}/:runId/checks/:checkId/decision`, async (request, reply) => {
+    const { workspaceId, incidentId, runId, checkId } = request.params;
+    const { user } = await requireMembership(request, store, workspaceId, "maintainer");
+    const body = parseBody(ReviewDecisionBody, request.body);
+    await loadIncident(workspaceId, incidentId);
+    const run = looksLikeId("inv", runId) ? await store.findInvestigationRun(workspaceId, incidentId, runId) : null;
+    if (run === null) throw investigationNotFound();
+    if (!run.report.suggestedChecks.some((c) => c.id === checkId)) throw checkNotFound();
+
+    const result = await store.recordReviewDecision({
+      id: newId("rvw"),
+      workspaceId,
+      incidentId,
+      investigationRunId: run.id,
+      checkId,
+      decision: body.decision,
+      note: body.note,
+      decidedById: user.id,
+    });
+    if (result.outcome === "not_found") throw investigationNotFound();
+    if (result.outcome === "outdated") {
+      throw investigationOutdated({
+        runIncidentVersion: result.runIncidentVersion,
+        currentIncidentVersion: result.currentIncidentVersion,
+      });
+    }
+    const view = reviewDecisionView(result.decision);
+    if (result.outcome === "existing") {
+      const d = result.decision;
+      const same = d.decision === body.decision && d.note === body.note && d.decidedById === user.id;
+      if (!same) throw checkAlreadyReviewed(view);
+      reply.code(200);
+      return { data: view, replayed: true };
+    }
+    request.log.info({ investigationRunId: run.id, checkId, decision: body.decision }, "review decision recorded");
+    reply.code(201);
+    return { data: view, replayed: false };
   });
 }

@@ -20,6 +20,9 @@ import {
   type EventQuery,
   type CreateIncidentResult,
   type CreateInvestigationRunResult,
+  type NewReviewDecision,
+  type RecordReviewDecisionResult,
+  type ReviewDecisionRecord,
   type InvestigationRunRecord,
   type NewInvestigationRun,
   type EventRecord,
@@ -226,6 +229,34 @@ function toInvestigationRun(row: InvestigationRunRow): InvestigationRunRecord {
     report: row.report as InvestigationRunRecord["report"],
     requestedById: row.requested_by_id,
     createdAt: row.created_at,
+  };
+}
+
+interface ReviewDecisionRow {
+  id: string;
+  workspace_id: string;
+  incident_id: string;
+  investigation_run_id: string;
+  check_id: string;
+  decision: string;
+  note: string | null;
+  incident_version: number;
+  decided_by_id: string;
+  decided_at: Date;
+}
+
+function toReviewDecision(row: ReviewDecisionRow): ReviewDecisionRecord {
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    incidentId: row.incident_id,
+    investigationRunId: row.investigation_run_id,
+    checkId: row.check_id,
+    decision: row.decision as ReviewDecisionRecord["decision"],
+    note: row.note,
+    incidentVersion: Number(row.incident_version),
+    decidedById: row.decided_by_id,
+    decidedAt: row.decided_at,
   };
 }
 
@@ -469,6 +500,58 @@ export class PrismaStore implements Store {
       SELECT * FROM investigation_runs
       WHERE workspace_id = ${workspaceId} AND incident_id = ${incidentId} AND id = ${runId}`;
     return rows[0] === undefined ? null : toInvestigationRun(rows[0]);
+  }
+
+  async recordReviewDecision(input: NewReviewDecision): Promise<RecordReviewDecisionResult> {
+    return this.db.$transaction(async (tx): Promise<RecordReviewDecisionResult> => {
+      // FOR SHARE: incident updates take FOR UPDATE, so the version cannot
+      // move between this read and the insert.
+      const incidents = await tx.$queryRaw<{ version: number }[]>`
+        SELECT version FROM incidents
+        WHERE workspace_id = ${input.workspaceId} AND id = ${input.incidentId}
+        FOR SHARE`;
+      const runs = await tx.$queryRaw<{ incident_version: number }[]>`
+        SELECT incident_version FROM investigation_runs
+        WHERE workspace_id = ${input.workspaceId} AND incident_id = ${input.incidentId}
+          AND id = ${input.investigationRunId}`;
+      if (incidents[0] === undefined || runs[0] === undefined) return { outcome: "not_found" };
+
+      const existing = async () => {
+        const rows = await tx.$queryRaw<ReviewDecisionRow[]>`
+          SELECT * FROM review_decisions
+          WHERE workspace_id = ${input.workspaceId} AND investigation_run_id = ${input.investigationRunId}
+            AND check_id = ${input.checkId}`;
+        return rows[0] === undefined ? null : toReviewDecision(rows[0]);
+      };
+      const before = await existing();
+      if (before !== null) return { outcome: "existing", decision: before };
+
+      const runVersion = Number(runs[0].incident_version);
+      const currentVersion = Number(incidents[0].version);
+      if (runVersion !== currentVersion) {
+        return { outcome: "outdated", runIncidentVersion: runVersion, currentIncidentVersion: currentVersion };
+      }
+      // ON CONFLICT: of concurrent first decisions on one check, one row is stored.
+      const inserted = await tx.$queryRaw<ReviewDecisionRow[]>`
+        INSERT INTO review_decisions (id, workspace_id, incident_id, investigation_run_id, check_id, decision, note,
+          incident_version, decided_by_id)
+        VALUES (${input.id}, ${input.workspaceId}, ${input.incidentId}, ${input.investigationRunId}, ${input.checkId},
+          ${input.decision}, ${input.note}, ${runVersion}, ${input.decidedById})
+        ON CONFLICT (workspace_id, investigation_run_id, check_id) DO NOTHING
+        RETURNING *`;
+      if (inserted[0] !== undefined) return { outcome: "created", decision: toReviewDecision(inserted[0]) };
+      const winner = await existing();
+      if (winner === null) throw new Error("review decision vanished after a conflicting insert");
+      return { outcome: "existing", decision: winner };
+    });
+  }
+
+  async listReviewDecisions(workspaceId: string, investigationRunId: string) {
+    const rows = await this.db.$queryRaw<ReviewDecisionRow[]>`
+      SELECT * FROM review_decisions
+      WHERE workspace_id = ${workspaceId} AND investigation_run_id = ${investigationRunId}
+      ORDER BY decided_at, id COLLATE "C"`;
+    return rows.map(toReviewDecision);
   }
 
   async findIncident(workspaceId: string, incidentId: string) {

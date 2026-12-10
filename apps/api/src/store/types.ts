@@ -281,6 +281,41 @@ export type CreateInvestigationRunResult =
   | { outcome: "created" | "existing"; run: InvestigationRunRecord }
   | { outcome: "incident_not_found" };
 
+export const REVIEW_DECISIONS = ["accepted", "rejected"] as const;
+export type ReviewDecisionValue = (typeof REVIEW_DECISIONS)[number];
+
+/** A maintainer's decision on one suggested check of an investigation run. Never changed. */
+export interface ReviewDecisionRecord {
+  id: string;
+  workspaceId: string;
+  incidentId: string;
+  investigationRunId: string;
+  /** The suggested check's ID inside the run's report. */
+  checkId: string;
+  decision: ReviewDecisionValue;
+  /** Required for a rejection. */
+  note: string | null;
+  /** The incident version the decision was made on (always the run's version). */
+  incidentVersion: number;
+  decidedById: string;
+  decidedAt: Date;
+}
+
+export type NewReviewDecision = Omit<ReviewDecisionRecord, "decidedAt" | "incidentVersion">;
+
+/**
+ * - created:  stored now
+ * - existing: the check already has a decision; that decision is returned
+ *             unchanged (the caller tells a replay from a conflict)
+ * - outdated: the incident changed since the run, so its checks can no longer
+ *             be reviewed; `currentIncidentVersion` is the stored version
+ * - not_found: the run is not in this workspace and incident
+ */
+export type RecordReviewDecisionResult =
+  | { outcome: "created" | "existing"; decision: ReviewDecisionRecord }
+  | { outcome: "outdated"; runIncidentVersion: number; currentIncidentVersion: number }
+  | { outcome: "not_found" };
+
 export type RoleChangeResult = "updated" | "not_member" | "last_owner";
 export type RemoveMemberResult = "removed" | "not_member" | "last_owner";
 
@@ -343,6 +378,15 @@ export interface Store {
   /** Newest first. */
   listInvestigationRuns(workspaceId: string, incidentId: string, limit: number): Promise<InvestigationRunRecord[]>;
   findInvestigationRun(workspaceId: string, incidentId: string, runId: string): Promise<InvestigationRunRecord | null>;
+
+  /**
+   * Records the first decision on a check. The incident row is share-locked
+   * while the run's incident version is compared, so an incident update cannot
+   * slip between the check and the insert; concurrent decisions store one row.
+   */
+  recordReviewDecision(input: NewReviewDecision): Promise<RecordReviewDecisionResult>;
+  /** A run's decisions in the order they were made. */
+  listReviewDecisions(workspaceId: string, investigationRunId: string): Promise<ReviewDecisionRecord[]>;
 
   /** Stores a canonical event once; `fingerprint` decides duplicate vs conflict. */
   insertEvent(input: { event: NormalizedEvent; repositoryId: string; fingerprint: string }): Promise<InsertEventResult>;

@@ -90,7 +90,9 @@ describe("investigations", () => {
 
     const detail = await ctx.call("vera", "GET", `${incidents}/${incident.id}/investigations/${run.id}`);
     expect(detail.statusCode).toBe(200);
-    expect(detail.json().data).toEqual(run);
+    const { review, ...stored } = detail.json().data as Run & { review: { counts: object } };
+    expect(stored).toEqual(run);
+    expect(review.counts).toEqual({ pending: 3, accepted: 0, rejected: 0 });
   });
 
   it("reuses the stored run for the same incident version and evidence", async () => {
