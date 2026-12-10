@@ -90,3 +90,41 @@ export const staleVersion = (current: unknown) =>
 
 export const invalidTransition = (from: string, to: string, allowed: readonly string[]) =>
   new HttpError(409, "invalid_transition", `An incident cannot move from ${from} to ${to}.`, { from, to, allowed });
+
+export const investigationNotFound = () =>
+  new HttpError(404, "investigation_not_found", "Investigation run not found.");
+
+/**
+ * The investigator returned a report that failed citation validation (an
+ * unknown evidence ID, a missing citation, a malformed report). Nothing is
+ * stored; `details.issues` says what was wrong.
+ */
+export const invalidInvestigationReport = (details: {
+  investigator: { name: string; version: number };
+  issues: unknown;
+  issuesOmitted: number;
+}) =>
+  new HttpError(
+    502,
+    "invalid_investigation_report",
+    "The investigator returned a report that cites evidence outside this investigation or is malformed; it was not stored.",
+    details,
+  );
+
+export const checkNotFound = () =>
+  new HttpError(404, "check_not_found", "This investigation run has no suggested check with that ID.");
+
+/** The incident changed after the run; its checks must be reviewed on a new run. */
+export const investigationOutdated = (details: { runIncidentVersion: number; currentIncidentVersion: number }) =>
+  new HttpError(
+    409,
+    "investigation_outdated",
+    "The incident changed after this investigation ran; start a new investigation to review its checks.",
+    details,
+  );
+
+/** `details.current` is the decision already recorded; decisions are final. */
+export const checkAlreadyReviewed = (current: unknown) =>
+  new HttpError(409, "check_already_reviewed", "This check already has a different decision; decisions are final.", {
+    current,
+  });

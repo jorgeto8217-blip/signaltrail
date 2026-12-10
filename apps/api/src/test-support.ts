@@ -1,5 +1,5 @@
 import { hashToken } from "./auth/tokens.js";
-import { buildServer } from "./server.js";
+import { buildServer, type ServerOptions } from "./server.js";
 import { MemoryStore } from "./store/memory.js";
 
 /** Users and tokens for route tests; workspaces are created through the API. */
@@ -12,10 +12,10 @@ export const people = {
 
 export type Person = keyof typeof people;
 
-export function setup() {
+export function setup(options: Pick<ServerOptions, "investigators"> = {}) {
   const store = new MemoryStore();
   for (const { token, ...user } of Object.values(people)) store.addUser(user, hashToken(token));
-  const app = buildServer({ logger: false, store });
+  const app = buildServer({ logger: false, store, ...options });
 
   const call = (who: Person | null, method: "GET" | "POST" | "PATCH" | "DELETE", url: string, payload?: object) =>
     app.inject({

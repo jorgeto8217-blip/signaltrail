@@ -1,6 +1,8 @@
 import type { EventKind, NormalizedEvent } from "@signaltrail/contracts";
 import type { WorkspaceRole } from "../auth/roles.js";
 import type { EventCursor } from "../events/canonical.js";
+import type { EvidencePack } from "../investigator/evidence.js";
+import type { InvestigationReport } from "../investigator/mock.js";
 import type { IncidentChanges, IncidentSeverity, IncidentState, IncidentStatus } from "../incidents/lifecycle.js";
 
 export interface UserRecord {
@@ -250,6 +252,106 @@ export type UpdateIncidentResult =
   | { outcome: "invalid_transition"; incident: IncidentRecord; from: IncidentStatus; to: IncidentStatus }
   | { outcome: "not_found" | "unknown_repository" };
 
+/** One investigator run over an incident's evidence pack. Append-only. */
+export interface InvestigationRunRecord {
+  id: string;
+  workspaceId: string;
+  incidentId: string;
+  /** The incident version the evidence was selected for. */
+  incidentVersion: number;
+  investigator: string;
+  investigatorVersion: number;
+  /** SHA-256 (hex) of the evidence pack's canonical JSON. */
+  evidenceDigest: string;
+  evidence: EvidencePack;
+  report: InvestigationReport;
+  requestedById: string;
+  createdAt: Date;
+}
+
+export type NewInvestigationRun = Omit<InvestigationRunRecord, "createdAt">;
+
+/**
+ * - created:  stored now
+ * - existing: a run with the same incident version, investigator (+ version)
+ *             and evidence digest was already stored; that run is returned
+ * - incident_not_found: the incident is not in this workspace
+ */
+export type CreateInvestigationRunResult =
+  | { outcome: "created" | "existing"; run: InvestigationRunRecord }
+  | { outcome: "incident_not_found" };
+
+export const REVIEW_DECISIONS = ["accepted", "rejected"] as const;
+export type ReviewDecisionValue = (typeof REVIEW_DECISIONS)[number];
+
+/** A maintainer's decision on one suggested check of an investigation run. Never changed. */
+export interface ReviewDecisionRecord {
+  id: string;
+  workspaceId: string;
+  incidentId: string;
+  investigationRunId: string;
+  /** The suggested check's ID inside the run's report. */
+  checkId: string;
+  decision: ReviewDecisionValue;
+  /** Required for a rejection. */
+  note: string | null;
+  /** The incident version the decision was made on (always the run's version). */
+  incidentVersion: number;
+  decidedById: string;
+  decidedAt: Date;
+}
+
+export type NewReviewDecision = Omit<ReviewDecisionRecord, "decidedAt" | "incidentVersion">;
+
+/**
+ * - created:  stored now
+ * - existing: the check already has a decision; that decision is returned
+ *             unchanged (the caller tells a replay from a conflict)
+ * - outdated: the incident changed since the run, so its checks can no longer
+ *             be reviewed; `currentIncidentVersion` is the stored version
+ * - not_found: the run is not in this workspace and incident
+ */
+export type RecordReviewDecisionResult =
+  | { outcome: "created" | "existing"; decision: ReviewDecisionRecord }
+  | { outcome: "outdated"; runIncidentVersion: number; currentIncidentVersion: number }
+  | { outcome: "not_found" };
+
+export const AUDIT_ACTIONS = ["investigation.created", "review.accepted", "review.rejected", "review.refused"] as const;
+export type AuditAction = (typeof AUDIT_ACTIONS)[number];
+
+/**
+ * One entry of an incident's review history. Append-only: written in the same
+ * transaction as the run or decision it records (refusals on their own), never
+ * changed.
+ */
+export interface AuditEntryRecord {
+  id: string;
+  workspaceId: string;
+  incidentId: string;
+  action: AuditAction;
+  actorId: string;
+  investigationRunId: string | null;
+  checkId: string | null;
+  /** Action-specific facts (versions, decision, note, refusal reason); never secrets. */
+  details: Record<string, unknown>;
+  occurredAt: Date;
+}
+
+export type NewAuditEntry = Omit<AuditEntryRecord, "occurredAt">;
+
+export interface AuditCursor {
+  occurredAt: string;
+  id: string;
+}
+
+export interface AuditQuery {
+  /** Entries strictly older than this one (newest-first paging). */
+  before?: AuditCursor;
+  limit: number;
+  action?: AuditAction;
+  investigationRunId?: string;
+}
+
 export type RoleChangeResult = "updated" | "not_member" | "last_owner";
 export type RemoveMemberResult = "removed" | "not_member" | "last_owner";
 
@@ -303,6 +405,31 @@ export interface Store {
     incidentId: string,
     input: { expectedVersion: number; changes: IncidentChanges; now: Date },
   ): Promise<UpdateIncidentResult>;
+
+  /**
+   * Stores a run once per (incident, incident version, investigator, version,
+   * evidence digest); a repeat returns the stored run, also under concurrency.
+   * `audit` is appended in the same transaction, only when a run is stored.
+   */
+  createInvestigationRun(input: NewInvestigationRun, audit: NewAuditEntry): Promise<CreateInvestigationRunResult>;
+  /** Newest first. */
+  listInvestigationRuns(workspaceId: string, incidentId: string, limit: number): Promise<InvestigationRunRecord[]>;
+  findInvestigationRun(workspaceId: string, incidentId: string, runId: string): Promise<InvestigationRunRecord | null>;
+
+  /**
+   * Records the first decision on a check. The incident row is share-locked
+   * while the run's incident version is compared, so an incident update cannot
+   * slip between the check and the insert; concurrent decisions store one row.
+   * `audit` is appended in the same transaction, only when a decision is stored.
+   */
+  recordReviewDecision(input: NewReviewDecision, audit: NewAuditEntry): Promise<RecordReviewDecisionResult>;
+  /** A run's decisions in the order they were made. */
+  listReviewDecisions(workspaceId: string, investigationRunId: string): Promise<ReviewDecisionRecord[]>;
+
+  /** Appends an entry on its own (refused review attempts). */
+  appendAuditEntry(entry: NewAuditEntry): Promise<AuditEntryRecord>;
+  /** An incident's audit entries, newest first. */
+  listAuditEntries(workspaceId: string, incidentId: string, query: AuditQuery): Promise<AuditEntryRecord[]>;
 
   /** Stores a canonical event once; `fingerprint` decides duplicate vs conflict. */
   insertEvent(input: { event: NormalizedEvent; repositoryId: string; fingerprint: string }): Promise<InsertEventResult>;

@@ -13,6 +13,15 @@ import {
   type DeliveryRecord,
   type EventQuery,
   type CreateIncidentResult,
+  type AuditEntryRecord,
+  type AuditQuery,
+  type NewAuditEntry,
+  type CreateInvestigationRunResult,
+  type NewReviewDecision,
+  type RecordReviewDecisionResult,
+  type ReviewDecisionRecord,
+  type InvestigationRunRecord,
+  type NewInvestigationRun,
   type EventRecord,
   type IncidentQuery,
   type IncidentRecord,
@@ -45,6 +54,9 @@ export class MemoryStore implements Store {
   private readonly payloads = new Map<string, Buffer>(); // delivery record ID → payload
   private readonly claimed = new Set<string>(); // delivery record IDs being processed
   private readonly incidents = new Map<string, IncidentRecord>(); // "<ws>:<incident id>"
+  private readonly investigations: InvestigationRunRecord[] = [];
+  private readonly reviews: ReviewDecisionRecord[] = [];
+  private readonly audit: AuditEntryRecord[] = [];
   private clock = 0;
 
   /** Test helper: a user plus one API token hash. */
@@ -260,6 +272,94 @@ export class MemoryStore implements Store {
     };
     this.incidents.set(key, updated);
     return { outcome: "updated", incident: structuredClone(updated) };
+  }
+
+  async createInvestigationRun(input: NewInvestigationRun, audit: NewAuditEntry): Promise<CreateInvestigationRunResult> {
+    if (!this.incidents.has(`${input.workspaceId}:${input.incidentId}`)) return { outcome: "incident_not_found" };
+    const existing = this.investigations.find(
+      (r) =>
+        r.workspaceId === input.workspaceId &&
+        r.incidentId === input.incidentId &&
+        r.incidentVersion === input.incidentVersion &&
+        r.investigator === input.investigator &&
+        r.investigatorVersion === input.investigatorVersion &&
+        r.evidenceDigest === input.evidenceDigest,
+    );
+    if (existing !== undefined) return { outcome: "existing", run: structuredClone(existing) };
+    const run: InvestigationRunRecord = { ...structuredClone(input), createdAt: this.now() };
+    this.investigations.push(run);
+    this.audit.push({ ...structuredClone(audit), occurredAt: run.createdAt });
+    return { outcome: "created", run: structuredClone(run) };
+  }
+
+  async listInvestigationRuns(workspaceId: string, incidentId: string, limit: number) {
+    return this.investigations
+      .filter((r) => r.workspaceId === workspaceId && r.incidentId === incidentId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+      .slice(0, limit)
+      .map((r) => structuredClone(r));
+  }
+
+  async findInvestigationRun(workspaceId: string, incidentId: string, runId: string) {
+    const run = this.investigations.find(
+      (r) => r.workspaceId === workspaceId && r.incidentId === incidentId && r.id === runId,
+    );
+    return run === undefined ? null : structuredClone(run);
+  }
+
+  async recordReviewDecision(input: NewReviewDecision, audit: NewAuditEntry): Promise<RecordReviewDecisionResult> {
+    const run = this.investigations.find(
+      (r) => r.workspaceId === input.workspaceId && r.incidentId === input.incidentId && r.id === input.investigationRunId,
+    );
+    const incident = this.incidents.get(`${input.workspaceId}:${input.incidentId}`);
+    if (run === undefined || incident === undefined) return { outcome: "not_found" };
+    const existing = this.reviews.find(
+      (d) =>
+        d.workspaceId === input.workspaceId && d.investigationRunId === input.investigationRunId && d.checkId === input.checkId,
+    );
+    if (existing !== undefined) return { outcome: "existing", decision: structuredClone(existing) };
+    if (incident.version !== run.incidentVersion) {
+      return { outcome: "outdated", runIncidentVersion: run.incidentVersion, currentIncidentVersion: incident.version };
+    }
+    const decision: ReviewDecisionRecord = {
+      ...structuredClone(input),
+      incidentVersion: run.incidentVersion,
+      decidedAt: this.now(),
+    };
+    this.reviews.push(decision);
+    this.audit.push({ ...structuredClone(audit), occurredAt: decision.decidedAt });
+    return { outcome: "created", decision: structuredClone(decision) };
+  }
+
+  async listReviewDecisions(workspaceId: string, investigationRunId: string) {
+    return this.reviews
+      .filter((d) => d.workspaceId === workspaceId && d.investigationRunId === investigationRunId)
+      .map((d) => structuredClone(d));
+  }
+
+  async appendAuditEntry(entry: NewAuditEntry) {
+    const stored: AuditEntryRecord = { ...structuredClone(entry), occurredAt: this.now() };
+    this.audit.push(stored);
+    return structuredClone(stored);
+  }
+
+  async listAuditEntries(workspaceId: string, incidentId: string, query: AuditQuery) {
+    const newerFirst = (a: AuditEntryRecord, b: AuditEntryRecord) =>
+      b.occurredAt.getTime() - a.occurredAt.getTime() || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+    const { before } = query;
+    return this.audit
+      .filter(
+        (e) =>
+          e.workspaceId === workspaceId &&
+          e.incidentId === incidentId &&
+          (query.action === undefined || e.action === query.action) &&
+          (query.investigationRunId === undefined || e.investigationRunId === query.investigationRunId) &&
+          (before === undefined ||
+            newerFirst(e, { ...e, occurredAt: new Date(before.occurredAt), id: before.id }) > 0),
+      )
+      .sort(newerFirst)
+      .slice(0, query.limit)
+      .map((e) => structuredClone(e));
   }
 
   async insertEvent(input: { event: NormalizedEvent; repositoryId: string; fingerprint: string }): Promise<InsertEventResult> {
