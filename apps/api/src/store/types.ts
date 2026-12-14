@@ -119,6 +119,38 @@ export interface DeliveryProcessing {
   eventId: string | null;
   /** While pending after an error: not retried before this time. */
   retryAfter: Date | null;
+  /** Failed-job recovery: how often a maintainer put it back in the queue, when and who last did. */
+  recovery: JobRecovery;
+}
+
+/**
+ * Failed-job recovery. A failed delivery or outbox message can be put back
+ * in the queue by a maintainer (after the cause was fixed); it gets a fresh
+ * retry budget (`attemptBase` = attempts when it was requeued, so attempts
+ * keep counting forwards) and the requeue is recorded. Requeues are bounded.
+ */
+export interface JobRecovery {
+  /** Attempts made before the last requeue; the retry budget counts from here. */
+  attemptBase: number;
+  requeueCount: number;
+  requeuedAt: Date | null;
+  requeuedById: string | null;
+}
+
+export const MAX_REQUEUES = 20;
+
+export const noRecovery = (): JobRecovery => ({ attemptBase: 0, requeueCount: 0, requeuedAt: null, requeuedById: null });
+
+/**
+ * - requeued:      back to pending with a fresh retry budget
+ * - not_failed:    only failed jobs can be requeued (pending ones are still in the queue)
+ * - limit_reached: it was requeued `MAX_REQUEUES` times already
+ */
+export type RequeueResult<T> = { outcome: "requeued" | "not_failed" | "limit_reached"; job: T };
+
+export interface RequeueInput {
+  userId: string;
+  now: Date;
 }
 
 /** A delivery handed to the normalizer, with its exact payload bytes. */
@@ -171,6 +203,78 @@ export function settleDelivery(
     return { status: "duplicate", note: "already recorded from another delivery", eventId };
   }
   return { status: "failed", note: `conflicts with stored events ${stored.existingIds.join(", ")}`, eventId: null };
+}
+
+/**
+ * Outbox: messages written in the same transaction as the change they
+ * describe, then handed to a publisher by the relay. A message is never lost
+ * once its change is committed; it may be published more than once (a relay
+ * that dies after publishing but before recording it), so consumers dedupe by
+ * message ID.
+ *
+ * - pending:   waiting for the relay (or for a retry after a publish error)
+ * - published: the publisher accepted it (final)
+ * - failed:    retries ran out; `lastError` says why (final)
+ */
+export const OUTBOX_TOPICS = ["timeline.event_recorded"] as const;
+export type OutboxTopic = (typeof OUTBOX_TOPICS)[number];
+export const OUTBOX_STATUSES = ["pending", "published", "failed"] as const;
+export type OutboxStatus = (typeof OUTBOX_STATUSES)[number];
+
+export interface OutboxMessageRecord {
+  id: string;
+  workspaceId: string;
+  topic: OutboxTopic;
+  /** What the message is about (the event ID); one message per topic and subject. */
+  subjectId: string;
+  payload: Record<string, unknown>;
+  status: OutboxStatus;
+  /** Publish attempts so far, counted when the relay claims the message. */
+  attempts: number;
+  createdAt: Date;
+  /** Not claimed before this time (retry backoff). */
+  availableAt: Date;
+  /** While a relay holds the message: others leave it alone until this time. */
+  claimedUntil: Date | null;
+  publishedAt: Date | null;
+  lastError: string | null;
+  recovery: JobRecovery;
+}
+
+/** The outbox message a stored event produces; written only when the event is new. */
+export function eventRecordedMessage(event: NormalizedEvent, repositoryId: string) {
+  return {
+    topic: "timeline.event_recorded" as const,
+    subjectId: event.id,
+    payload: {
+      eventId: event.id,
+      kind: event.kind,
+      repositoryId,
+      commitSha: event.commitSha,
+      occurredAt: event.occurredAt,
+    },
+  };
+}
+
+export interface ClaimOutboxInput {
+  now: Date;
+  /** How long the claim holds before another relay may take the message. */
+  leaseMs: number;
+  limit: number;
+  /**
+   * Messages that already had this many attempts (since their last requeue)
+   * are not claimed again; one whose last claim expired without a result is
+   * marked failed instead.
+   */
+  maxAttempts: number;
+}
+
+/** A publish error on the attempt `attempt` (the claim's attempt number). */
+export interface OutboxFailureInput {
+  error: string;
+  now: Date;
+  retryAt: Date;
+  maxAttempts: number;
 }
 
 export interface NewDelivery {
@@ -232,6 +336,16 @@ export interface IncidentQuery {
   status?: IncidentStatus;
   severity?: IncidentSeverity;
   repositoryId?: string;
+  /**
+   * Literal text, matched case-insensitively inside the title or summary, or
+   * equal to the incident ID. No wildcards: `%` and `_` are plain characters.
+   */
+  text?: string;
+  /**
+   * Only incidents whose evidence includes an event on exactly this commit:
+   * an event of a covered repository inside the incident's evidence window.
+   */
+  commitSha?: string;
 }
 
 /**
@@ -452,12 +566,43 @@ export interface Store {
   processNextDelivery(decide: (delivery: PendingDelivery) => DeliveryDecision, now: Date): Promise<DeliveryRecord | null>;
   /**
    * Counts a failed attempt: the delivery stays pending until `retryAfter`, or
-   * becomes `failed` once it has had `maxAttempts` attempts.
+   * becomes `failed` once it has had `maxAttempts` attempts since its last requeue.
    */
   recordProcessingError(
     recordId: string,
     input: { note: string; retryAfter: Date; maxAttempts: number; now: Date },
   ): Promise<DeliveryRecord | null>;
+
+  /**
+   * Claims up to `limit` due pending messages in creation order (skipping ones
+   * another relay holds) and counts the attempt. Also fails messages whose
+   * last allowed attempt's claim expired. Returns the claimed messages.
+   */
+  claimOutboxMessages(input: ClaimOutboxInput): Promise<OutboxMessageRecord[]>;
+  /**
+   * Records a successful publish. Only the claim that made attempt `attempt`
+   * can settle the message; returns null when that claim is no longer current.
+   */
+  markOutboxPublished(messageId: string, attempt: number, now: Date): Promise<OutboxMessageRecord | null>;
+  /** Records a publish error: back to pending until `retryAt`, or failed after `maxAttempts` attempts since the last requeue. */
+  recordOutboxFailure(messageId: string, attempt: number, input: OutboxFailureInput): Promise<OutboxMessageRecord | null>;
+  /** Messages of a workspace, oldest first (tests and diagnostics). */
+  listOutboxMessages(workspaceId: string, query: { status?: OutboxStatus; limit: number }): Promise<OutboxMessageRecord[]>;
+
+  /** A workspace's failed deliveries, oldest first. */
+  listFailedDeliveries(workspaceId: string, limit: number): Promise<DeliveryRecord[]>;
+  /**
+   * Puts a failed delivery back in the queue with a fresh retry budget (row
+   * locked, so concurrent requeues count once). Null when the workspace has no
+   * such delivery.
+   */
+  requeueDelivery(workspaceId: string, recordId: string, input: RequeueInput): Promise<RequeueResult<DeliveryRecord> | null>;
+  /** Same for a failed outbox message; it is due at once. */
+  requeueOutboxMessage(
+    workspaceId: string,
+    messageId: string,
+    input: RequeueInput,
+  ): Promise<RequeueResult<OutboxMessageRecord> | null>;
 }
 
 /** GitHub owner and repository names are case-insensitive. */

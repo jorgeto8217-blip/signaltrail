@@ -1,12 +1,22 @@
 import { compareEvents, type NormalizedEvent } from "@signaltrail/contracts";
 import type { WorkspaceRole } from "../auth/roles.js";
+import { newId } from "../ids.js";
 import type { EventCursor } from "../events/canonical.js";
-import { applyIncidentChanges, normalizeRepositoryIds, type IncidentChanges } from "../incidents/lifecycle.js";
+import { applyIncidentChanges, evidenceWindow, normalizeRepositoryIds, type IncidentChanges } from "../incidents/lifecycle.js";
 import {
   compareMembers,
   repositoryKey,
   DeliveryProcessingError,
   settleDelivery,
+  MAX_REQUEUES,
+  noRecovery,
+  type JobRecovery,
+  type RequeueInput,
+  eventRecordedMessage,
+  type ClaimOutboxInput,
+  type OutboxFailureInput,
+  type OutboxMessageRecord,
+  type OutboxStatus,
   type DeleteRepositoryResult,
   type DeliveryDecision,
   type DeliveryQuery,
@@ -52,6 +62,7 @@ export class MemoryStore implements Store {
   private readonly eventSources = new Map<string, string>(); // "<ws>:<source>:<kind>:<source id>" → event ID
   private readonly deliveries = new Map<string, DeliveryRecord>(); // "<ws>:<repo>:<delivery id>"
   private readonly payloads = new Map<string, Buffer>(); // delivery record ID → payload
+  private readonly outbox = new Map<string, OutboxMessageRecord>(); // message ID
   private readonly claimed = new Set<string>(); // delivery record IDs being processed
   private readonly incidents = new Map<string, IncidentRecord>(); // "<ws>:<incident id>"
   private readonly investigations: InvestigationRunRecord[] = [];
@@ -244,11 +255,24 @@ export class MemoryStore implements Store {
           (query.status === undefined || i.status === query.status) &&
           (query.severity === undefined || i.severity === query.severity) &&
           (query.repositoryId === undefined || i.repositoryIds.includes(query.repositoryId)) &&
+          (query.text === undefined || matchesText(i, query.text)) &&
+          (query.commitSha === undefined || this.hasCommitEvidence(i, query.commitSha)) &&
           (before === undefined || newestFirst(i, before) > 0),
       )
       .sort((a, b) => newestFirst(a, { startedAt: b.startedAt.toISOString(), id: b.id }))
       .slice(0, query.limit)
       .map((i) => structuredClone(i));
+  }
+
+  private hasCommitEvidence(incident: IncidentRecord, commitSha: string): boolean {
+    const window = evidenceWindow(incident);
+    for (const { event, repositoryId } of this.events.values()) {
+      if (event.workspaceId !== incident.workspaceId || event.commitSha !== commitSha) continue;
+      if (!incident.repositoryIds.includes(repositoryId)) continue;
+      const at = Date.parse(event.occurredAt);
+      if (at >= window.from.getTime() && (window.to === null || at <= window.to.getTime())) return true;
+    }
+    return false;
   }
 
   async updateIncident(
@@ -372,6 +396,21 @@ export class MemoryStore implements Store {
     if (byId === undefined && bySourceId === undefined) {
       this.events.set(idKey, { ...structuredClone(input), recordedAt: this.now() });
       this.eventSources.set(sourceKey, event.id);
+      const createdAt = this.now();
+      const message: OutboxMessageRecord = {
+        id: newId("obx"),
+        workspaceId: event.workspaceId,
+        ...structuredClone(eventRecordedMessage(event, input.repositoryId)),
+        status: "pending",
+        attempts: 0,
+        createdAt,
+        availableAt: createdAt,
+        claimedUntil: null,
+        publishedAt: null,
+        lastError: null,
+        recovery: noRecovery(),
+      };
+      this.outbox.set(message.id, message);
       return { outcome: "created" };
     }
     if (byId !== undefined && bySourceId === event.id && byId.fingerprint === input.fingerprint) {
@@ -417,7 +456,15 @@ export class MemoryStore implements Store {
         receivedAt,
         lastReceivedAt: receivedAt,
         receiveCount: 1,
-        processing: { status: "pending", attempts: 0, processedAt: null, note: null, eventId: null, retryAfter: null },
+        processing: {
+          status: "pending",
+          attempts: 0,
+          processedAt: null,
+          note: null,
+          eventId: null,
+          retryAfter: null,
+          recovery: noRecovery(),
+        },
       };
       this.deliveries.set(key, delivery);
       this.payloads.set(delivery.id, Buffer.from(payload));
@@ -475,6 +522,7 @@ export class MemoryStore implements Store {
           : null;
       const settled = settleDelivery(decision, stored);
       next.processing = {
+        ...next.processing,
         ...settled,
         attempts: next.processing.attempts + 1,
         processedAt: now,
@@ -495,21 +543,140 @@ export class MemoryStore implements Store {
     const delivery = [...this.deliveries.values()].find((d) => d.id === recordId);
     if (delivery === undefined || delivery.processing.status !== "pending") return null;
     const attempts = delivery.processing.attempts + 1;
-    const giveUp = attempts >= input.maxAttempts;
+    const used = attempts - delivery.processing.recovery.attemptBase;
+    const giveUp = used >= input.maxAttempts;
     delivery.processing = {
+      ...delivery.processing,
       status: giveUp ? "failed" : "pending",
       attempts,
       processedAt: giveUp ? input.now : null,
-      note: giveUp ? `gave up after ${attempts} attempts: ${input.note}` : input.note,
+      note: giveUp ? `gave up after ${used} attempts: ${input.note}` : input.note,
       eventId: null,
       retryAfter: giveUp ? null : input.retryAfter,
     };
     return copyDelivery(delivery);
   }
+
+  async claimOutboxMessages(input: ClaimOutboxInput) {
+    const now = input.now.getTime();
+    const messages = [...this.outbox.values()].sort(compareOutbox);
+    for (const m of messages) {
+      const used = m.attempts - m.recovery.attemptBase;
+      if (m.status === "pending" && used >= input.maxAttempts && m.claimedUntil !== null && m.claimedUntil.getTime() <= now) {
+        m.status = "failed";
+        m.claimedUntil = null;
+        m.lastError = clipError(
+          `claim expired without a result after ${used} attempts${m.lastError === null ? "" : `: ${m.lastError}`}`,
+        );
+      }
+    }
+    const due = messages
+      .filter(
+        (m) =>
+          m.status === "pending" &&
+          m.availableAt.getTime() <= now &&
+          m.attempts - m.recovery.attemptBase < input.maxAttempts &&
+          (m.claimedUntil === null || m.claimedUntil.getTime() <= now),
+      )
+      .slice(0, input.limit);
+    for (const m of due) {
+      m.attempts += 1;
+      m.claimedUntil = new Date(now + input.leaseMs);
+    }
+    return due.map(copyOutbox);
+  }
+
+  async markOutboxPublished(messageId: string, attempt: number, now: Date) {
+    const m = this.outbox.get(messageId);
+    if (m === undefined || m.status !== "pending" || m.attempts !== attempt) return null;
+    Object.assign(m, { status: "published", publishedAt: now, claimedUntil: null });
+    return copyOutbox(m);
+  }
+
+  async recordOutboxFailure(messageId: string, attempt: number, input: OutboxFailureInput) {
+    const m = this.outbox.get(messageId);
+    if (m === undefined || m.status !== "pending" || m.attempts !== attempt) return null;
+    const used = attempt - m.recovery.attemptBase;
+    const giveUp = used >= input.maxAttempts;
+    Object.assign(m, {
+      status: giveUp ? "failed" : "pending",
+      lastError: clipError(giveUp ? `gave up after ${used} attempts: ${input.error}` : input.error),
+      claimedUntil: null,
+      availableAt: giveUp ? input.now : input.retryAt,
+    });
+    return copyOutbox(m);
+  }
+
+  async listOutboxMessages(workspaceId: string, query: { status?: OutboxStatus; limit: number }) {
+    return [...this.outbox.values()]
+      .filter((m) => m.workspaceId === workspaceId && (query.status === undefined || m.status === query.status))
+      .sort(compareOutbox)
+      .slice(0, query.limit)
+      .map(copyOutbox);
+  }
+
+  async listFailedDeliveries(workspaceId: string, limit: number) {
+    return [...this.deliveries.values()]
+      .filter((d) => d.workspaceId === workspaceId && d.processing.status === "failed")
+      .sort(compareDeliveries)
+      .slice(0, limit)
+      .map(copyDelivery);
+  }
+
+  async requeueDelivery(workspaceId: string, recordId: string, input: RequeueInput) {
+    const d = [...this.deliveries.values()].find((x) => x.id === recordId && x.workspaceId === workspaceId);
+    if (d === undefined) return null;
+    const refusal = requeueRefusal(d.processing.status, d.processing.recovery);
+    if (refusal !== null) return { outcome: refusal, job: copyDelivery(d) };
+    d.processing = {
+      ...d.processing,
+      status: "pending",
+      processedAt: null,
+      retryAfter: null,
+      eventId: null,
+      recovery: requeued(d.processing.attempts, d.processing.recovery, input),
+    };
+    return { outcome: "requeued" as const, job: copyDelivery(d) };
+  }
+
+  async requeueOutboxMessage(workspaceId: string, messageId: string, input: RequeueInput) {
+    const m = this.outbox.get(messageId);
+    if (m === undefined || m.workspaceId !== workspaceId) return null;
+    const refusal = requeueRefusal(m.status, m.recovery);
+    if (refusal !== null) return { outcome: refusal, job: copyOutbox(m) };
+    Object.assign(m, {
+      status: "pending",
+      availableAt: input.now,
+      claimedUntil: null,
+      recovery: requeued(m.attempts, m.recovery, input),
+    });
+    return { outcome: "requeued" as const, job: copyOutbox(m) };
+  }
+}
+
+function requeueRefusal(status: string, recovery: JobRecovery): "not_failed" | "limit_reached" | null {
+  if (status !== "failed") return "not_failed";
+  return recovery.requeueCount >= MAX_REQUEUES ? "limit_reached" : null;
+}
+
+function requeued(attempts: number, recovery: JobRecovery, input: RequeueInput): JobRecovery {
+  return { attemptBase: attempts, requeueCount: recovery.requeueCount + 1, requeuedAt: input.now, requeuedById: input.userId };
+}
+
+function copyOutbox(m: OutboxMessageRecord): OutboxMessageRecord {
+  return structuredClone(m);
+}
+
+function compareOutbox(a: OutboxMessageRecord, b: OutboxMessageRecord): number {
+  return a.createdAt.getTime() - b.createdAt.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+function clipError(error: string): string {
+  return error.length <= 500 ? error : `${error.slice(0, 499)}…`;
 }
 
 function copyDelivery(d: DeliveryRecord): DeliveryRecord {
-  return { ...d, processing: { ...d.processing } };
+  return { ...d, processing: { ...d.processing, recovery: { ...d.processing.recovery } } };
 }
 
 /** Ascending (receivedAt, id), ids compared bytewise. */
@@ -539,4 +706,14 @@ function newestFirst(a: IncidentRecord, b: { startedAt: string; id: string }): n
   const bt = Date.parse(b.startedAt);
   if (at !== bt) return bt - at;
   return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+}
+
+/** Same rule as the SQL store: `strpos(lower(column), lower(text)) > 0`, or the exact ID. */
+function matchesText(i: IncidentRecord, text: string): boolean {
+  const needle = text.toLowerCase();
+  return (
+    i.id === text ||
+    i.title.toLowerCase().includes(needle) ||
+    (i.summary !== null && i.summary.toLowerCase().includes(needle))
+  );
 }

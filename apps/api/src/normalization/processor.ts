@@ -100,15 +100,20 @@ export async function drainDeliveries(
  */
 export async function runWorker(
   store: Store,
-  options: ProcessorOptions & { idleMs?: number; signal: AbortSignal; onDrain?: (summary: DrainSummary) => void },
+  options: ProcessorOptions & {
+    idleMs?: number;
+    signal: AbortSignal;
+    onDrain?: (summary: DrainSummary) => void;
+    /** More work for each round (the outbox relay); returns how many items it handled. */
+    alsoRun?: () => Promise<number>;
+  },
 ): Promise<void> {
   const idleMs = options.idleMs ?? 1000;
   while (!options.signal.aborted) {
     const summary = await drainDeliveries(store, { ...options, limit: 100 });
-    if (summary.processed + summary.retried > 0) {
-      options.onDrain?.(summary);
-      continue;
-    }
+    if (summary.processed + summary.retried > 0) options.onDrain?.(summary);
+    const extra = options.alsoRun === undefined ? 0 : await options.alsoRun();
+    if (summary.processed + summary.retried + extra > 0) continue;
     await sleep(idleMs, options.signal);
   }
 }

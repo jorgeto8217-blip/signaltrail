@@ -131,11 +131,20 @@ export async function listRepositories(workspaceId: string): Promise<Repository[
 
 export function listIncidents(
   workspaceId: string,
-  query: { status?: IncidentStatus; severity?: IncidentSeverity; cursor?: string; limit?: number },
+  query: {
+    status?: IncidentStatus;
+    severity?: IncidentSeverity;
+    q?: string;
+    commitSha?: string;
+    cursor?: string;
+    limit?: number;
+  },
 ): Promise<IncidentPage> {
   return get<IncidentPage>(`${ws(workspaceId)}/incidents`, {
     status: query.status,
     severity: query.severity,
+    q: query.q,
+    commitSha: query.commitSha,
     cursor: query.cursor,
     limit: query.limit?.toString(),
   });

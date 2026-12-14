@@ -10,7 +10,7 @@ export function apiProblem(error: unknown) {
   if (error instanceof ApiError && error.status === 404) notFound();
   if (error instanceof ApiUnavailableError) {
     return (
-      <main>
+      <main id="main" tabIndex={-1}>
         <h1>SignalTrail</h1>
         <p role="alert">{error.message}</p>
         <p>

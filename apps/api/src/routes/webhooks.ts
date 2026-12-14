@@ -12,7 +12,7 @@ import {
   repositoryNotFound,
 } from "../errors.js";
 import { looksLikeId, newId } from "../ids.js";
-import { repositoryKey, type DeliveryCursor, type DeliveryRecord, type Store } from "../store/types.js";
+import { repositoryKey, type DeliveryCursor, type DeliveryRecord, type JobRecovery, type Store } from "../store/types.js";
 import { verifySignature } from "../webhooks/signature.js";
 
 /** GitHub caps webhook payloads at 25 MB; SignalTrail only needs deployment and CI events. */
@@ -36,7 +36,14 @@ const ListDeliveriesQuery = z
   })
   .strict();
 
-const deliveryView = (d: DeliveryRecord) => ({
+export const recoveryView = (r: JobRecovery) => ({
+  attemptBase: r.attemptBase,
+  requeueCount: r.requeueCount,
+  requeuedAt: r.requeuedAt?.toISOString() ?? null,
+  requeuedById: r.requeuedById,
+});
+
+export const deliveryView = (d: DeliveryRecord) => ({
   id: d.id,
   repositoryId: d.repositoryId,
   deliveryId: d.deliveryId,
@@ -54,6 +61,7 @@ const deliveryView = (d: DeliveryRecord) => ({
     note: d.processing.note,
     eventId: d.processing.eventId,
     retryAfter: d.processing.retryAfter?.toISOString() ?? null,
+    recovery: recoveryView(d.processing.recovery),
   },
 });
 

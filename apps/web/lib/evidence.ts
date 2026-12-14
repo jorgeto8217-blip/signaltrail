@@ -43,7 +43,33 @@ export function looksLikeId(prefix: string, value: string): boolean {
 export interface IncidentListParams {
   status?: IncidentStatus;
   severity?: IncidentSeverity;
+  /** Search text, trimmed, at most MAX_SEARCH_LENGTH characters. */
+  q?: string;
+  /** Full lowercase commit SHA. */
+  commit?: string;
   cursor?: string;
+}
+
+/** Same limit as the API's `q` (UTF-16 code units, like JavaScript string length). */
+export const MAX_SEARCH_LENGTH = 100;
+const COMMIT_SHA = /^[0-9a-f]{40}$/;
+
+/** Trims; drops blank text and text the API would refuse (too long, control characters). */
+export function cleanSearchText(value: string | undefined): string | undefined {
+  const text = value?.trim();
+  if (text === undefined || text === "" || text.length > MAX_SEARCH_LENGTH) return undefined;
+  return /[\u0000-\u001f\u007f]/.test(text) ? undefined : text;
+}
+
+/** Accepts a full SHA in either case (as copied from GitHub); anything else is dropped. */
+export function cleanCommitSha(value: string | undefined): string | undefined {
+  const sha = value?.trim().toLowerCase();
+  return sha !== undefined && COMMIT_SHA.test(sha) ? sha : undefined;
+}
+
+/** The list's filters as URL query values (no cursor), for links that keep them. */
+export function incidentFilterQuery(params: IncidentListParams): Record<string, string | undefined> {
+  return { q: params.q, commit: params.commit, status: params.status, severity: params.severity };
 }
 
 /** Unknown or malformed values are dropped, so a hand-edited URL still shows a page. */
@@ -52,6 +78,8 @@ export function readIncidentListParams(params: RawParams): IncidentListParams {
   return {
     ...optional("status", oneOf(INCIDENT_STATUSES, single(params, "status"))),
     ...optional("severity", oneOf(INCIDENT_SEVERITIES, single(params, "severity"))),
+    ...optional("q", cleanSearchText(single(params, "q"))),
+    ...optional("commit", cleanCommitSha(single(params, "commit"))),
     ...optional("cursor", cursor !== undefined && CURSOR.test(cursor) ? cursor : undefined),
   };
 }

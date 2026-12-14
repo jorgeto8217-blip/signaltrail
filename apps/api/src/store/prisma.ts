@@ -1,6 +1,7 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { NormalizedEventSchema, type NormalizedEvent } from "@signaltrail/contracts";
 import type { WorkspaceRole } from "../auth/roles.js";
+import { newId } from "../ids.js";
 import {
   applyIncidentChanges,
   normalizeRepositoryIds,
@@ -13,6 +14,14 @@ import {
   repositoryKey,
   DeliveryProcessingError,
   settleDelivery,
+  MAX_REQUEUES,
+  type JobRecovery,
+  type RequeueInput,
+  eventRecordedMessage,
+  type ClaimOutboxInput,
+  type OutboxFailureInput,
+  type OutboxMessageRecord,
+  type OutboxStatus,
   type DeleteRepositoryResult,
   type DeliveryDecision,
   type DeliveryQuery,
@@ -116,11 +125,30 @@ interface DeliveryRow {
   processing_note: string | null;
   event_id: string | null;
   retry_after: Date | null;
+  attempt_base: number;
+  requeue_count: number;
+  requeued_at: Date | null;
+  requeued_by_id: string | null;
 }
 
 const deliveryColumns = Prisma.sql`id, workspace_id, repository_id, delivery_id, event, action, payload_sha256,
   octet_length(payload) AS payload_bytes, received_at, last_received_at, receive_count, processing_status,
-  processing_attempts, processed_at, processing_note, event_id, retry_after`;
+  processing_attempts, processed_at, processing_note, event_id, retry_after, attempt_base, requeue_count,
+  requeued_at, requeued_by_id`;
+
+function toRecovery(row: {
+  attempt_base: number;
+  requeue_count: number;
+  requeued_at: Date | null;
+  requeued_by_id: string | null;
+}): JobRecovery {
+  return {
+    attemptBase: Number(row.attempt_base),
+    requeueCount: Number(row.requeue_count),
+    requeuedAt: row.requeued_at,
+    requeuedById: row.requeued_by_id,
+  };
+}
 
 function toDeliveryRecord(row: DeliveryRow): DeliveryRecord {
   return {
@@ -142,6 +170,7 @@ function toDeliveryRecord(row: DeliveryRow): DeliveryRecord {
       note: row.processing_note,
       eventId: row.event_id,
       retryAfter: row.retry_after,
+      recovery: toRecovery(row),
     },
   };
 }
@@ -633,6 +662,21 @@ export class PrismaStore implements Store {
       filters.push(Prisma.sql`EXISTS (SELECT 1 FROM incident_repositories r
         WHERE r.workspace_id = i.workspace_id AND r.incident_id = i.id AND r.repository_id = ${query.repositoryId})`);
     }
+    if (query.text !== undefined) {
+      // strpos instead of LIKE: the text is matched literally, nothing to escape.
+      filters.push(Prisma.sql`(i.id = ${query.text}
+        OR strpos(lower(i.title), lower(${query.text})) > 0
+        OR strpos(lower(coalesce(i.summary, '')), lower(${query.text})) > 0)`);
+    }
+    if (query.commitSha !== undefined) {
+      // Same window as evidenceWindow(): start − lookback … resolvedAt, both inclusive.
+      filters.push(Prisma.sql`EXISTS (SELECT 1 FROM incident_repositories r
+        JOIN normalized_events e ON e.workspace_id = r.workspace_id AND e.repository_id = r.repository_id
+        WHERE r.workspace_id = i.workspace_id AND r.incident_id = i.id
+          AND e.commit_sha = ${query.commitSha}
+          AND e.occurred_at >= i.started_at - make_interval(mins => i.lookback_minutes)
+          AND (i.resolved_at IS NULL OR e.occurred_at <= i.resolved_at))`);
+    }
     const { before } = query;
     if (before !== undefined) {
       filters.push(Prisma.sql`(i.started_at, i.id COLLATE "C") < (${new Date(before.startedAt)}::timestamptz, ${before.id})`);
@@ -684,7 +728,8 @@ export class PrismaStore implements Store {
   }
 
   async insertEvent(input: { event: NormalizedEvent; repositoryId: string; fingerprint: string }): Promise<InsertEventResult> {
-    return insertEventRow(this.db, input);
+    // The event and its outbox message commit together or not at all.
+    return this.db.$transaction((tx) => insertEventRow(tx, input));
   }
 
   async listEvents(workspaceId: string, query: EventQuery): Promise<EventRecord[]> {
@@ -808,23 +853,193 @@ export class PrismaStore implements Store {
     const rows = await this.db.$queryRaw<DeliveryRow[]>`
       UPDATE webhook_deliveries
       SET processing_attempts = processing_attempts + 1,
-          processing_status = CASE WHEN processing_attempts + 1 >= ${input.maxAttempts} THEN 'failed' ELSE 'pending' END,
-          processing_note = CASE WHEN processing_attempts + 1 >= ${input.maxAttempts}
-            THEN 'gave up after ' || (processing_attempts + 1) || ' attempts: ' || ${input.note}
+          processing_status = CASE WHEN processing_attempts + 1 - attempt_base >= ${input.maxAttempts} THEN 'failed' ELSE 'pending' END,
+          processing_note = CASE WHEN processing_attempts + 1 - attempt_base >= ${input.maxAttempts}
+            THEN 'gave up after ' || (processing_attempts + 1 - attempt_base) || ' attempts: ' || ${input.note}
             ELSE ${input.note} END,
-          processed_at = CASE WHEN processing_attempts + 1 >= ${input.maxAttempts} THEN ${input.now}::timestamptz ELSE NULL END,
-          retry_after = CASE WHEN processing_attempts + 1 >= ${input.maxAttempts} THEN NULL ELSE ${input.retryAfter}::timestamptz END
+          processed_at = CASE WHEN processing_attempts + 1 - attempt_base >= ${input.maxAttempts} THEN ${input.now}::timestamptz ELSE NULL END,
+          retry_after = CASE WHEN processing_attempts + 1 - attempt_base >= ${input.maxAttempts} THEN NULL ELSE ${input.retryAfter}::timestamptz END
       WHERE id = ${recordId} AND processing_status = 'pending'
       RETURNING ${deliveryColumns}`;
     const [row] = rows;
     return row === undefined ? null : toDeliveryRecord(row);
   }
+
+  async claimOutboxMessages(input: ClaimOutboxInput): Promise<OutboxMessageRecord[]> {
+    const until = new Date(input.now.getTime() + input.leaseMs);
+    return this.db.$transaction(async (tx) => {
+      // A relay that died during the last allowed attempt leaves an expired
+      // claim behind; that message will not be tried again.
+      await tx.$executeRaw`
+        UPDATE outbox_messages
+        SET status = 'failed', claimed_until = NULL,
+            last_error = left('claim expired without a result after ' || (attempts - attempt_base) || ' attempts'
+              || coalesce(': ' || last_error, ''), 500)
+        WHERE status = 'pending' AND attempts - attempt_base >= ${input.maxAttempts}
+          AND claimed_until IS NOT NULL AND claimed_until <= ${input.now}`;
+      // SKIP LOCKED keeps concurrent relays off the same rows; the lease keeps
+      // them off rows another relay is still publishing.
+      const rows = await tx.$queryRaw<OutboxRow[]>`
+        UPDATE outbox_messages
+        SET attempts = attempts + 1, claimed_until = ${until}
+        WHERE id IN (
+          SELECT id FROM outbox_messages
+          WHERE status = 'pending' AND available_at <= ${input.now} AND attempts - attempt_base < ${input.maxAttempts}
+            AND (claimed_until IS NULL OR claimed_until <= ${input.now})
+          ORDER BY created_at, id COLLATE "C"
+          LIMIT ${input.limit}
+          FOR UPDATE SKIP LOCKED)
+        RETURNING ${outboxColumns}`;
+      return rows.map(toOutboxRecord).sort(compareOutbox);
+    });
+  }
+
+  async markOutboxPublished(messageId: string, attempt: number, now: Date) {
+    const rows = await this.db.$queryRaw<OutboxRow[]>`
+      UPDATE outbox_messages
+      SET status = 'published', published_at = ${now}, claimed_until = NULL
+      WHERE id = ${messageId} AND status = 'pending' AND attempts = ${attempt}
+      RETURNING ${outboxColumns}`;
+    const [row] = rows;
+    return row === undefined ? null : toOutboxRecord(row);
+  }
+
+  async recordOutboxFailure(messageId: string, attempt: number, input: OutboxFailureInput) {
+    // Give up once the attempts since the last requeue reach the limit.
+    const rows = await this.db.$queryRaw<OutboxRow[]>`
+      UPDATE outbox_messages
+      SET status = CASE WHEN attempts - attempt_base >= ${input.maxAttempts} THEN 'failed' ELSE 'pending' END,
+          last_error = left(CASE WHEN attempts - attempt_base >= ${input.maxAttempts}
+            THEN 'gave up after ' || (attempts - attempt_base) || ' attempts: ' || ${input.error}
+            ELSE ${input.error} END, 500),
+          claimed_until = NULL,
+          available_at = CASE WHEN attempts - attempt_base >= ${input.maxAttempts}
+            THEN ${input.now}::timestamptz ELSE ${input.retryAt}::timestamptz END
+      WHERE id = ${messageId} AND status = 'pending' AND attempts = ${attempt}
+      RETURNING ${outboxColumns}`;
+    const [row] = rows;
+    return row === undefined ? null : toOutboxRecord(row);
+  }
+
+  async listOutboxMessages(workspaceId: string, query: { status?: OutboxStatus; limit: number }) {
+    const filters = [Prisma.sql`workspace_id = ${workspaceId}`];
+    if (query.status !== undefined) filters.push(Prisma.sql`status = ${query.status}`);
+    const rows = await this.db.$queryRaw<OutboxRow[]>`
+      SELECT ${outboxColumns} FROM outbox_messages
+      WHERE ${Prisma.join(filters, " AND ")}
+      ORDER BY created_at, id COLLATE "C"
+      LIMIT ${query.limit}`;
+    return rows.map(toOutboxRecord);
+  }
+
+  async listFailedDeliveries(workspaceId: string, limit: number) {
+    const rows = await this.db.$queryRaw<DeliveryRow[]>`
+      SELECT ${deliveryColumns} FROM webhook_deliveries
+      WHERE workspace_id = ${workspaceId} AND processing_status = 'failed'
+      ORDER BY received_at, id COLLATE "C"
+      LIMIT ${limit}`;
+    return rows.map(toDeliveryRecord);
+  }
+
+  async requeueDelivery(workspaceId: string, recordId: string, input: RequeueInput) {
+    return this.db.$transaction(async (tx) => {
+      // The row lock makes concurrent requeues of one delivery count once.
+      const locked = await tx.$queryRaw<DeliveryRow[]>`
+        SELECT ${deliveryColumns} FROM webhook_deliveries
+        WHERE workspace_id = ${workspaceId} AND id = ${recordId}
+        FOR UPDATE`;
+      const [row] = locked;
+      if (row === undefined) return null;
+      const current = toDeliveryRecord(row);
+      const refusal = requeueRefusal(current.processing.status, current.processing.recovery);
+      if (refusal !== null) return { outcome: refusal, job: current };
+      // The note keeps the failure that led here until the next attempt replaces it.
+      const updated = await tx.$queryRaw<DeliveryRow[]>`
+        UPDATE webhook_deliveries
+        SET processing_status = 'pending', processed_at = NULL, retry_after = NULL, event_id = NULL,
+            attempt_base = processing_attempts, requeue_count = requeue_count + 1,
+            requeued_at = ${input.now}, requeued_by_id = ${input.userId}
+        WHERE id = ${recordId}
+        RETURNING ${deliveryColumns}`;
+      return { outcome: "requeued" as const, job: toDeliveryRecord(updated[0]!) };
+    });
+  }
+
+  async requeueOutboxMessage(workspaceId: string, messageId: string, input: RequeueInput) {
+    return this.db.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<OutboxRow[]>`
+        SELECT ${outboxColumns} FROM outbox_messages
+        WHERE workspace_id = ${workspaceId} AND id = ${messageId}
+        FOR UPDATE`;
+      const [row] = locked;
+      if (row === undefined) return null;
+      const current = toOutboxRecord(row);
+      const refusal = requeueRefusal(current.status, current.recovery);
+      if (refusal !== null) return { outcome: refusal, job: current };
+      const updated = await tx.$queryRaw<OutboxRow[]>`
+        UPDATE outbox_messages
+        SET status = 'pending', available_at = ${input.now}, claimed_until = NULL,
+            attempt_base = attempts, requeue_count = requeue_count + 1,
+            requeued_at = ${input.now}, requeued_by_id = ${input.userId}
+        WHERE id = ${messageId}
+        RETURNING ${outboxColumns}`;
+      return { outcome: "requeued" as const, job: toOutboxRecord(updated[0]!) };
+    });
+  }
 }
 
-type Db = PrismaClient | Prisma.TransactionClient;
+function requeueRefusal(status: string, recovery: JobRecovery): "not_failed" | "limit_reached" | null {
+  if (status !== "failed") return "not_failed";
+  return recovery.requeueCount >= MAX_REQUEUES ? "limit_reached" : null;
+}
+
+interface OutboxRow {
+  id: string;
+  workspace_id: string;
+  topic: string;
+  subject_id: string;
+  payload: Record<string, unknown>;
+  status: string;
+  attempts: number;
+  created_at: Date;
+  available_at: Date;
+  claimed_until: Date | null;
+  published_at: Date | null;
+  last_error: string | null;
+  attempt_base: number;
+  requeue_count: number;
+  requeued_at: Date | null;
+  requeued_by_id: string | null;
+}
+
+const outboxColumns = Prisma.sql`id, workspace_id, topic, subject_id, payload, status, attempts, created_at,
+  available_at, claimed_until, published_at, last_error, attempt_base, requeue_count, requeued_at, requeued_by_id`;
+
+function toOutboxRecord(row: OutboxRow): OutboxMessageRecord {
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    topic: row.topic as OutboxMessageRecord["topic"],
+    subjectId: row.subject_id,
+    payload: row.payload,
+    status: row.status as OutboxStatus,
+    attempts: Number(row.attempts),
+    createdAt: row.created_at,
+    availableAt: row.available_at,
+    claimedUntil: row.claimed_until,
+    publishedAt: row.published_at,
+    lastError: row.last_error,
+    recovery: toRecovery(row),
+  };
+}
+
+function compareOutbox(a: OutboxMessageRecord, b: OutboxMessageRecord): number {
+  return a.createdAt.getTime() - b.createdAt.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
 
 async function insertEventRow(
-  db: Db,
+  db: Prisma.TransactionClient,
   input: { event: NormalizedEvent; repositoryId: string; fingerprint: string },
 ): Promise<InsertEventResult> {
   const { event, repositoryId, fingerprint } = input;
@@ -840,7 +1055,14 @@ async function insertEventRow(
       ${event.provenance.fixture ?? null}, ${fingerprint})
     ON CONFLICT DO NOTHING
     RETURNING id`;
-  if (inserted.length > 0) return { outcome: "created" };
+  if (inserted.length > 0) {
+    const message = eventRecordedMessage(event, repositoryId);
+    await db.$executeRaw`
+      INSERT INTO outbox_messages (id, workspace_id, topic, subject_id, payload)
+      VALUES (${newId("obx")}, ${event.workspaceId}, ${message.topic}, ${message.subjectId},
+        ${JSON.stringify(message.payload)}::jsonb)`;
+    return { outcome: "created" };
+  }
 
   const existing = await db.$queryRaw<{ id: string; fingerprint: string }[]>`
     SELECT id, fingerprint FROM normalized_events
