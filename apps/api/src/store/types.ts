@@ -232,6 +232,16 @@ export interface IncidentQuery {
   status?: IncidentStatus;
   severity?: IncidentSeverity;
   repositoryId?: string;
+  /**
+   * Literal text, matched case-insensitively inside the title or summary, or
+   * equal to the incident ID. No wildcards: `%` and `_` are plain characters.
+   */
+  text?: string;
+  /**
+   * Only incidents whose evidence includes an event on exactly this commit:
+   * an event of a covered repository inside the incident's evidence window.
+   */
+  commitSha?: string;
 }
 
 /**

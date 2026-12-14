@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { TimelineEvent } from "./api";
 import {
+  cleanCommitSha,
+  cleanSearchText,
   describeEvent,
   formatLookback,
   formatOffset,
   formatUtc,
   hrefWith,
   incidentChangedSince,
+  incidentFilterQuery,
   isAdverse,
   looksLikeId,
   readEvidenceParams,
@@ -71,6 +74,50 @@ describe("readIncidentListParams", () => {
   it("drops unknown, repeated and malformed values", () => {
     expect(readIncidentListParams({ status: "closed", severity: ["sev1", "sev2"], cursor: "a b" })).toEqual({});
     expect(readIncidentListParams({ status: "", cursor: "x".repeat(513) })).toEqual({});
+  });
+
+  it("keeps a search and a commit, cleaned", () => {
+    expect(readIncidentListParams({ q: "  checkout  ", commit: ` ${SHA.toUpperCase()} ` })).toEqual({
+      q: "checkout",
+      commit: SHA,
+    });
+    expect(readIncidentListParams({ q: ["a", "b"], commit: "abc123" })).toEqual({});
+  });
+});
+
+describe("cleanSearchText", () => {
+  it("trims and drops blank text", () => {
+    expect(cleanSearchText("  100% cpu ")).toBe("100% cpu");
+    expect(cleanSearchText("   ")).toBeUndefined();
+    expect(cleanSearchText(undefined)).toBeUndefined();
+  });
+
+  it("drops text the API would refuse", () => {
+    expect(cleanSearchText("a".repeat(100))).toBe("a".repeat(100));
+    expect(cleanSearchText(`${"a".repeat(100)}  `)).toBe("a".repeat(100));
+    expect(cleanSearchText("a".repeat(101))).toBeUndefined();
+    expect(cleanSearchText("a\u0000b")).toBeUndefined();
+    expect(cleanSearchText("a\nb")).toBeUndefined();
+  });
+});
+
+describe("cleanCommitSha", () => {
+  it("accepts a full SHA in either case", () => {
+    expect(cleanCommitSha(SHA.toUpperCase())).toBe(SHA);
+    expect(cleanCommitSha(`  ${SHA}\n`)).toBe(SHA);
+  });
+
+  it("drops short, long and non-hex values", () => {
+    expect(cleanCommitSha(SHA.slice(0, 12))).toBeUndefined();
+    expect(cleanCommitSha(`${SHA}0`)).toBeUndefined();
+    expect(cleanCommitSha("g".repeat(40))).toBeUndefined();
+  });
+});
+
+describe("incidentFilterQuery", () => {
+  it("keeps the filters and leaves out the cursor", () => {
+    const query = incidentFilterQuery({ q: "checkout", commit: SHA, status: "open", cursor: "abc" });
+    expect(hrefWith("/x", query)).toBe(`/x?q=checkout&commit=${SHA}&status=open`);
   });
 });
 

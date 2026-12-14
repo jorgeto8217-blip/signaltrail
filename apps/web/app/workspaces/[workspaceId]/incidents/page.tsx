@@ -6,7 +6,9 @@ import {
   INCIDENT_STATUSES,
   STATUS_LABELS,
   formatUtc,
+  MAX_SEARCH_LENGTH,
   hrefWith,
+  incidentFilterQuery,
   looksLikeId,
   readIncidentListParams,
 } from "../../../../lib/evidence";
@@ -26,6 +28,8 @@ export default async function IncidentsPage({ params, searchParams }: Props) {
   if (!looksLikeId("ws", workspaceId)) notFound();
   const query = readIncidentListParams(await searchParams);
   const base = `/workspaces/${workspaceId}/incidents`;
+  const filters = incidentFilterQuery(query);
+  const searching = query.q !== undefined || query.commit !== undefined;
 
   let workspace: Workspace;
   let page: IncidentPage | null = null;
@@ -33,7 +37,14 @@ export default async function IncidentsPage({ params, searchParams }: Props) {
   try {
     workspace = await getWorkspace(workspaceId);
     try {
-      page = await listIncidents(workspaceId, { ...query, limit: PAGE_SIZE });
+      page = await listIncidents(workspaceId, {
+        ...(query.status === undefined ? {} : { status: query.status }),
+        ...(query.severity === undefined ? {} : { severity: query.severity }),
+        ...(query.q === undefined ? {} : { q: query.q }),
+        ...(query.commit === undefined ? {} : { commitSha: query.commit }),
+        ...(query.cursor === undefined ? {} : { cursor: query.cursor }),
+        limit: PAGE_SIZE,
+      });
     } catch (error) {
       if (!(error instanceof ApiError && error.code === "invalid_cursor")) throw error;
       invalidCursor = true;
@@ -49,7 +60,31 @@ export default async function IncidentsPage({ params, searchParams }: Props) {
       </nav>
       <h1>Incidents</h1>
 
-      <form className="filters" method="get" action={base}>
+      <form className="filters" method="get" action={base} role="search" aria-label="Search incidents">
+        <label>
+          Search
+          <input
+            type="search"
+            name="q"
+            defaultValue={query.q ?? ""}
+            maxLength={MAX_SEARCH_LENGTH}
+            aria-describedby="search-help"
+          />
+        </label>
+        <label>
+          Commit SHA
+          <input
+            type="text"
+            name="commit"
+            defaultValue={query.commit ?? ""}
+            maxLength={40}
+            pattern="[0-9a-fA-F]{40}"
+            spellCheck={false}
+            autoComplete="off"
+            className="mono"
+            aria-describedby="search-help"
+          />
+        </label>
         <label>
           Status
           <select name="status" defaultValue={query.status ?? ""}>
@@ -72,19 +107,26 @@ export default async function IncidentsPage({ params, searchParams }: Props) {
             ))}
           </select>
         </label>
-        <button type="submit">Filter</button>
+        <button type="submit">Search</button>
+        {(searching || query.status !== undefined || query.severity !== undefined) && <Link href={base}>Clear</Link>}
       </form>
+      <p id="search-help" className="muted">
+        Search matches words in the title or summary, or an exact incident ID. Commit SHA (all 40 characters) finds
+        incidents whose evidence window holds an event on that commit.
+      </p>
 
       {invalidCursor || page === null ? (
         <p className="notice" role="status">
-          That page link is no longer valid. <Link href={hrefWith(base, { status: query.status, severity: query.severity })}>Start from the newest incident</Link>.
+          That page link is no longer valid. <Link href={hrefWith(base, filters)}>Start from the newest incident</Link>.
         </p>
       ) : page.data.length === 0 ? (
-        <p>No incidents match.</p>
+        <p role="status">{searching ? "No incidents match this search." : "No incidents match."}</p>
       ) : (
         <div className="table-scroll">
           <table>
-            <caption className="muted">Newest start first, times in UTC</caption>
+            <caption className="muted">
+              {searching ? "Search results, newest start first" : "Newest start first"}, times in UTC
+            </caption>
             <thead>
               <tr>
                 <th scope="col">Incident</th>
@@ -114,10 +156,10 @@ export default async function IncidentsPage({ params, searchParams }: Props) {
 
       <div className="pager">
         {query.cursor !== undefined && (
-          <Link href={hrefWith(base, { status: query.status, severity: query.severity })}>Newest incidents</Link>
+          <Link href={hrefWith(base, filters)}>Newest incidents</Link>
         )}
         {page?.nextCursor && (
-          <Link href={hrefWith(base, { status: query.status, severity: query.severity, cursor: page.nextCursor })}>
+          <Link href={hrefWith(base, { ...filters, cursor: page.nextCursor })}>
             Older incidents
           </Link>
         )}

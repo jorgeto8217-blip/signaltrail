@@ -64,6 +64,22 @@ const UpdateIncidentBody = z
   .strict()
   .refine((b) => Object.keys(b).some((k) => k !== "version"), "must change at least one field");
 
+/** Longest search text, in characters after trimming. */
+export const MAX_SEARCH_LENGTH = 100;
+
+// Trimmed; blank means "no search" so an empty search box still lists everything.
+const searchText = z
+  .string()
+  .max(1000)
+  .transform((v) => v.trim())
+  .pipe(
+    z
+      .string()
+      .max(MAX_SEARCH_LENGTH, `must be at most ${MAX_SEARCH_LENGTH} characters`)
+      .refine((v) => !/[\u0000-\u001f\u007f]/.test(v), "must not contain control characters"),
+  )
+  .transform((v) => (v === "" ? undefined : v));
+
 const ListIncidentsQuery = z
   .object({
     limit: z.coerce.number().int().min(1).max(100).default(25),
@@ -71,6 +87,8 @@ const ListIncidentsQuery = z
     status: z.enum(INCIDENT_STATUSES).optional(),
     severity: z.enum(INCIDENT_SEVERITIES).optional(),
     repositoryId: repositoryId.optional(),
+    q: searchText.optional(),
+    commitSha: z.string().regex(/^[0-9a-f]{40}$/, "must be a full 40-character lowercase commit SHA").optional(),
   })
   .strict();
 
@@ -170,12 +188,13 @@ export function registerIncidentRoutes(app: FastifyInstance, store: Store): void
     if (!parsed.success) {
       throw invalidRequest(parsed.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })));
     }
-    const { cursor, limit, ...filters } = parsed.data;
+    const { cursor, limit, q, ...filters } = parsed.data;
     const before = cursor === undefined ? undefined : decodeIncidentCursor(cursor);
     if (before === null) throw invalidCursor();
 
     const page = await store.listIncidents(workspaceId, {
       ...filters,
+      ...(q === undefined ? {} : { text: q }),
       ...(before === undefined ? {} : { before }),
       limit: limit + 1,
     });

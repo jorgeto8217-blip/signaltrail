@@ -633,6 +633,21 @@ export class PrismaStore implements Store {
       filters.push(Prisma.sql`EXISTS (SELECT 1 FROM incident_repositories r
         WHERE r.workspace_id = i.workspace_id AND r.incident_id = i.id AND r.repository_id = ${query.repositoryId})`);
     }
+    if (query.text !== undefined) {
+      // strpos instead of LIKE: the text is matched literally, nothing to escape.
+      filters.push(Prisma.sql`(i.id = ${query.text}
+        OR strpos(lower(i.title), lower(${query.text})) > 0
+        OR strpos(lower(coalesce(i.summary, '')), lower(${query.text})) > 0)`);
+    }
+    if (query.commitSha !== undefined) {
+      // Same window as evidenceWindow(): start − lookback … resolvedAt, both inclusive.
+      filters.push(Prisma.sql`EXISTS (SELECT 1 FROM incident_repositories r
+        JOIN normalized_events e ON e.workspace_id = r.workspace_id AND e.repository_id = r.repository_id
+        WHERE r.workspace_id = i.workspace_id AND r.incident_id = i.id
+          AND e.commit_sha = ${query.commitSha}
+          AND e.occurred_at >= i.started_at - make_interval(mins => i.lookback_minutes)
+          AND (i.resolved_at IS NULL OR e.occurred_at <= i.resolved_at))`);
+    }
     const { before } = query;
     if (before !== undefined) {
       filters.push(Prisma.sql`(i.started_at, i.id COLLATE "C") < (${new Date(before.startedAt)}::timestamptz, ${before.id})`);

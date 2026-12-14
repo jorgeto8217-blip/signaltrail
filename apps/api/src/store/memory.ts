@@ -1,7 +1,7 @@
 import { compareEvents, type NormalizedEvent } from "@signaltrail/contracts";
 import type { WorkspaceRole } from "../auth/roles.js";
 import type { EventCursor } from "../events/canonical.js";
-import { applyIncidentChanges, normalizeRepositoryIds, type IncidentChanges } from "../incidents/lifecycle.js";
+import { applyIncidentChanges, evidenceWindow, normalizeRepositoryIds, type IncidentChanges } from "../incidents/lifecycle.js";
 import {
   compareMembers,
   repositoryKey,
@@ -244,11 +244,24 @@ export class MemoryStore implements Store {
           (query.status === undefined || i.status === query.status) &&
           (query.severity === undefined || i.severity === query.severity) &&
           (query.repositoryId === undefined || i.repositoryIds.includes(query.repositoryId)) &&
+          (query.text === undefined || matchesText(i, query.text)) &&
+          (query.commitSha === undefined || this.hasCommitEvidence(i, query.commitSha)) &&
           (before === undefined || newestFirst(i, before) > 0),
       )
       .sort((a, b) => newestFirst(a, { startedAt: b.startedAt.toISOString(), id: b.id }))
       .slice(0, query.limit)
       .map((i) => structuredClone(i));
+  }
+
+  private hasCommitEvidence(incident: IncidentRecord, commitSha: string): boolean {
+    const window = evidenceWindow(incident);
+    for (const { event, repositoryId } of this.events.values()) {
+      if (event.workspaceId !== incident.workspaceId || event.commitSha !== commitSha) continue;
+      if (!incident.repositoryIds.includes(repositoryId)) continue;
+      const at = Date.parse(event.occurredAt);
+      if (at >= window.from.getTime() && (window.to === null || at <= window.to.getTime())) return true;
+    }
+    return false;
   }
 
   async updateIncident(
@@ -539,4 +552,14 @@ function newestFirst(a: IncidentRecord, b: { startedAt: string; id: string }): n
   const bt = Date.parse(b.startedAt);
   if (at !== bt) return bt - at;
   return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+}
+
+/** Same rule as the SQL store: `strpos(lower(column), lower(text)) > 0`, or the exact ID. */
+function matchesText(i: IncidentRecord, text: string): boolean {
+  const needle = text.toLowerCase();
+  return (
+    i.id === text ||
+    i.title.toLowerCase().includes(needle) ||
+    (i.summary !== null && i.summary.toLowerCase().includes(needle))
+  );
 }
