@@ -1,5 +1,6 @@
 import { compareEvents, type NormalizedEvent } from "@signaltrail/contracts";
 import type { WorkspaceRole } from "../auth/roles.js";
+import { newId } from "../ids.js";
 import type { EventCursor } from "../events/canonical.js";
 import { applyIncidentChanges, evidenceWindow, normalizeRepositoryIds, type IncidentChanges } from "../incidents/lifecycle.js";
 import {
@@ -7,6 +8,11 @@ import {
   repositoryKey,
   DeliveryProcessingError,
   settleDelivery,
+  eventRecordedMessage,
+  type ClaimOutboxInput,
+  type OutboxFailureInput,
+  type OutboxMessageRecord,
+  type OutboxStatus,
   type DeleteRepositoryResult,
   type DeliveryDecision,
   type DeliveryQuery,
@@ -52,6 +58,7 @@ export class MemoryStore implements Store {
   private readonly eventSources = new Map<string, string>(); // "<ws>:<source>:<kind>:<source id>" → event ID
   private readonly deliveries = new Map<string, DeliveryRecord>(); // "<ws>:<repo>:<delivery id>"
   private readonly payloads = new Map<string, Buffer>(); // delivery record ID → payload
+  private readonly outbox = new Map<string, OutboxMessageRecord>(); // message ID
   private readonly claimed = new Set<string>(); // delivery record IDs being processed
   private readonly incidents = new Map<string, IncidentRecord>(); // "<ws>:<incident id>"
   private readonly investigations: InvestigationRunRecord[] = [];
@@ -385,6 +392,20 @@ export class MemoryStore implements Store {
     if (byId === undefined && bySourceId === undefined) {
       this.events.set(idKey, { ...structuredClone(input), recordedAt: this.now() });
       this.eventSources.set(sourceKey, event.id);
+      const createdAt = this.now();
+      const message: OutboxMessageRecord = {
+        id: newId("obx"),
+        workspaceId: event.workspaceId,
+        ...structuredClone(eventRecordedMessage(event, input.repositoryId)),
+        status: "pending",
+        attempts: 0,
+        createdAt,
+        availableAt: createdAt,
+        claimedUntil: null,
+        publishedAt: null,
+        lastError: null,
+      };
+      this.outbox.set(message.id, message);
       return { outcome: "created" };
     }
     if (byId !== undefined && bySourceId === event.id && byId.fingerprint === input.fingerprint) {
@@ -519,6 +540,74 @@ export class MemoryStore implements Store {
     };
     return copyDelivery(delivery);
   }
+
+  async claimOutboxMessages(input: ClaimOutboxInput) {
+    const now = input.now.getTime();
+    const messages = [...this.outbox.values()].sort(compareOutbox);
+    for (const m of messages) {
+      if (m.status === "pending" && m.attempts >= input.maxAttempts && m.claimedUntil !== null && m.claimedUntil.getTime() <= now) {
+        m.status = "failed";
+        m.claimedUntil = null;
+        m.lastError = clipError(
+          `claim expired without a result after ${m.attempts} attempts${m.lastError === null ? "" : `: ${m.lastError}`}`,
+        );
+      }
+    }
+    const due = messages
+      .filter(
+        (m) =>
+          m.status === "pending" &&
+          m.availableAt.getTime() <= now &&
+          m.attempts < input.maxAttempts &&
+          (m.claimedUntil === null || m.claimedUntil.getTime() <= now),
+      )
+      .slice(0, input.limit);
+    for (const m of due) {
+      m.attempts += 1;
+      m.claimedUntil = new Date(now + input.leaseMs);
+    }
+    return due.map(copyOutbox);
+  }
+
+  async markOutboxPublished(messageId: string, attempt: number, now: Date) {
+    const m = this.outbox.get(messageId);
+    if (m === undefined || m.status !== "pending" || m.attempts !== attempt) return null;
+    Object.assign(m, { status: "published", publishedAt: now, claimedUntil: null });
+    return copyOutbox(m);
+  }
+
+  async recordOutboxFailure(messageId: string, attempt: number, input: OutboxFailureInput) {
+    const m = this.outbox.get(messageId);
+    if (m === undefined || m.status !== "pending" || m.attempts !== attempt) return null;
+    const giveUp = attempt >= input.maxAttempts;
+    Object.assign(m, {
+      status: giveUp ? "failed" : "pending",
+      lastError: clipError(giveUp ? `gave up after ${attempt} attempts: ${input.error}` : input.error),
+      claimedUntil: null,
+      availableAt: giveUp ? input.now : input.retryAt,
+    });
+    return copyOutbox(m);
+  }
+
+  async listOutboxMessages(workspaceId: string, query: { status?: OutboxStatus; limit: number }) {
+    return [...this.outbox.values()]
+      .filter((m) => m.workspaceId === workspaceId && (query.status === undefined || m.status === query.status))
+      .sort(compareOutbox)
+      .slice(0, query.limit)
+      .map(copyOutbox);
+  }
+}
+
+function copyOutbox(m: OutboxMessageRecord): OutboxMessageRecord {
+  return structuredClone(m);
+}
+
+function compareOutbox(a: OutboxMessageRecord, b: OutboxMessageRecord): number {
+  return a.createdAt.getTime() - b.createdAt.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+function clipError(error: string): string {
+  return error.length <= 500 ? error : `${error.slice(0, 499)}…`;
 }
 
 function copyDelivery(d: DeliveryRecord): DeliveryRecord {

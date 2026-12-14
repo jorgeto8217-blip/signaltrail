@@ -1,6 +1,7 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { NormalizedEventSchema, type NormalizedEvent } from "@signaltrail/contracts";
 import type { WorkspaceRole } from "../auth/roles.js";
+import { newId } from "../ids.js";
 import {
   applyIncidentChanges,
   normalizeRepositoryIds,
@@ -13,6 +14,11 @@ import {
   repositoryKey,
   DeliveryProcessingError,
   settleDelivery,
+  eventRecordedMessage,
+  type ClaimOutboxInput,
+  type OutboxFailureInput,
+  type OutboxMessageRecord,
+  type OutboxStatus,
   type DeleteRepositoryResult,
   type DeliveryDecision,
   type DeliveryQuery,
@@ -699,7 +705,8 @@ export class PrismaStore implements Store {
   }
 
   async insertEvent(input: { event: NormalizedEvent; repositoryId: string; fingerprint: string }): Promise<InsertEventResult> {
-    return insertEventRow(this.db, input);
+    // The event and its outbox message commit together or not at all.
+    return this.db.$transaction((tx) => insertEventRow(tx, input));
   }
 
   async listEvents(workspaceId: string, query: EventQuery): Promise<EventRecord[]> {
@@ -834,12 +841,117 @@ export class PrismaStore implements Store {
     const [row] = rows;
     return row === undefined ? null : toDeliveryRecord(row);
   }
+
+  async claimOutboxMessages(input: ClaimOutboxInput): Promise<OutboxMessageRecord[]> {
+    const until = new Date(input.now.getTime() + input.leaseMs);
+    return this.db.$transaction(async (tx) => {
+      // A relay that died during the last allowed attempt leaves an expired
+      // claim behind; that message will not be tried again.
+      await tx.$executeRaw`
+        UPDATE outbox_messages
+        SET status = 'failed', claimed_until = NULL,
+            last_error = left('claim expired without a result after ' || attempts || ' attempts'
+              || coalesce(': ' || last_error, ''), 500)
+        WHERE status = 'pending' AND attempts >= ${input.maxAttempts}
+          AND claimed_until IS NOT NULL AND claimed_until <= ${input.now}`;
+      // SKIP LOCKED keeps concurrent relays off the same rows; the lease keeps
+      // them off rows another relay is still publishing.
+      const rows = await tx.$queryRaw<OutboxRow[]>`
+        UPDATE outbox_messages
+        SET attempts = attempts + 1, claimed_until = ${until}
+        WHERE id IN (
+          SELECT id FROM outbox_messages
+          WHERE status = 'pending' AND available_at <= ${input.now} AND attempts < ${input.maxAttempts}
+            AND (claimed_until IS NULL OR claimed_until <= ${input.now})
+          ORDER BY created_at, id COLLATE "C"
+          LIMIT ${input.limit}
+          FOR UPDATE SKIP LOCKED)
+        RETURNING ${outboxColumns}`;
+      return rows.map(toOutboxRecord).sort(compareOutbox);
+    });
+  }
+
+  async markOutboxPublished(messageId: string, attempt: number, now: Date) {
+    const rows = await this.db.$queryRaw<OutboxRow[]>`
+      UPDATE outbox_messages
+      SET status = 'published', published_at = ${now}, claimed_until = NULL
+      WHERE id = ${messageId} AND status = 'pending' AND attempts = ${attempt}
+      RETURNING ${outboxColumns}`;
+    const [row] = rows;
+    return row === undefined ? null : toOutboxRecord(row);
+  }
+
+  async recordOutboxFailure(messageId: string, attempt: number, input: OutboxFailureInput) {
+    const giveUp = attempt >= input.maxAttempts;
+    const error = clipError(giveUp ? `gave up after ${attempt} attempts: ${input.error}` : input.error);
+    const rows = await this.db.$queryRaw<OutboxRow[]>`
+      UPDATE outbox_messages
+      SET status = ${giveUp ? "failed" : "pending"}, last_error = ${error}, claimed_until = NULL,
+          available_at = ${giveUp ? input.now : input.retryAt}
+      WHERE id = ${messageId} AND status = 'pending' AND attempts = ${attempt}
+      RETURNING ${outboxColumns}`;
+    const [row] = rows;
+    return row === undefined ? null : toOutboxRecord(row);
+  }
+
+  async listOutboxMessages(workspaceId: string, query: { status?: OutboxStatus; limit: number }) {
+    const filters = [Prisma.sql`workspace_id = ${workspaceId}`];
+    if (query.status !== undefined) filters.push(Prisma.sql`status = ${query.status}`);
+    const rows = await this.db.$queryRaw<OutboxRow[]>`
+      SELECT ${outboxColumns} FROM outbox_messages
+      WHERE ${Prisma.join(filters, " AND ")}
+      ORDER BY created_at, id COLLATE "C"
+      LIMIT ${query.limit}`;
+    return rows.map(toOutboxRecord);
+  }
 }
 
-type Db = PrismaClient | Prisma.TransactionClient;
+interface OutboxRow {
+  id: string;
+  workspace_id: string;
+  topic: string;
+  subject_id: string;
+  payload: Record<string, unknown>;
+  status: string;
+  attempts: number;
+  created_at: Date;
+  available_at: Date;
+  claimed_until: Date | null;
+  published_at: Date | null;
+  last_error: string | null;
+}
+
+const outboxColumns = Prisma.sql`id, workspace_id, topic, subject_id, payload, status, attempts, created_at,
+  available_at, claimed_until, published_at, last_error`;
+
+function toOutboxRecord(row: OutboxRow): OutboxMessageRecord {
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    topic: row.topic as OutboxMessageRecord["topic"],
+    subjectId: row.subject_id,
+    payload: row.payload,
+    status: row.status as OutboxStatus,
+    attempts: Number(row.attempts),
+    createdAt: row.created_at,
+    availableAt: row.available_at,
+    claimedUntil: row.claimed_until,
+    publishedAt: row.published_at,
+    lastError: row.last_error,
+  };
+}
+
+function compareOutbox(a: OutboxMessageRecord, b: OutboxMessageRecord): number {
+  return a.createdAt.getTime() - b.createdAt.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+function clipError(error: string): string {
+  return error.length <= 500 ? error : `${error.slice(0, 499)}…`;
+}
+
 
 async function insertEventRow(
-  db: Db,
+  db: Prisma.TransactionClient,
   input: { event: NormalizedEvent; repositoryId: string; fingerprint: string },
 ): Promise<InsertEventResult> {
   const { event, repositoryId, fingerprint } = input;
@@ -855,7 +967,14 @@ async function insertEventRow(
       ${event.provenance.fixture ?? null}, ${fingerprint})
     ON CONFLICT DO NOTHING
     RETURNING id`;
-  if (inserted.length > 0) return { outcome: "created" };
+  if (inserted.length > 0) {
+    const message = eventRecordedMessage(event, repositoryId);
+    await db.$executeRaw`
+      INSERT INTO outbox_messages (id, workspace_id, topic, subject_id, payload)
+      VALUES (${newId("obx")}, ${event.workspaceId}, ${message.topic}, ${message.subjectId},
+        ${JSON.stringify(message.payload)}::jsonb)`;
+    return { outcome: "created" };
+  }
 
   const existing = await db.$queryRaw<{ id: string; fingerprint: string }[]>`
     SELECT id, fingerprint FROM normalized_events

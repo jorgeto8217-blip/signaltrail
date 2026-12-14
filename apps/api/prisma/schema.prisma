@@ -62,6 +62,7 @@ model Workspace {
   investigationRuns InvestigationRun[]
   reviewDecisions   ReviewDecision[]
   auditEntries      AuditEntry[]
+  outboxMessages    OutboxMessage[]
 
   @@map("workspaces")
 }
@@ -285,4 +286,28 @@ model AuditEntry {
 
   @@index([workspaceId, incidentId, occurredAt, id])
   @@map("audit_entries")
+}
+
+/// Transactional outbox: written with the change it describes; the relay
+/// publishes due pending messages and records published/failed (final).
+/// CHECKs and the guard trigger live in the migration.
+model OutboxMessage {
+  id           String    @id
+  workspaceId  String    @map("workspace_id")
+  topic        String
+  subjectId    String    @map("subject_id")
+  payload      Json
+  status       String    @default("pending")
+  attempts     Int       @default(0)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  availableAt  DateTime  @default(now()) @map("available_at") @db.Timestamptz(3)
+  claimedUntil DateTime? @map("claimed_until") @db.Timestamptz(3)
+  publishedAt  DateTime? @map("published_at") @db.Timestamptz(3)
+  lastError    String?   @map("last_error")
+  workspace    Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, topic, subjectId])
+  @@index([status, availableAt, createdAt, id])
+  @@index([workspaceId, createdAt, id])
+  @@map("outbox_messages")
 }
