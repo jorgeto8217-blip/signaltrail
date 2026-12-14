@@ -54,9 +54,9 @@ export default async function IncidentsPage({ params, searchParams }: Props) {
   }
 
   return (
-    <main>
+    <main id="main" tabIndex={-1}>
       <nav className="breadcrumbs" aria-label="Breadcrumbs">
-        <Link href="/">Workspaces</Link> / {workspace.name}
+        <Link href="/">Workspaces</Link> / <span aria-current="page">{workspace.name}</span>
       </nav>
       <h1>Incidents</h1>
 
@@ -154,16 +154,14 @@ export default async function IncidentsPage({ params, searchParams }: Props) {
         </div>
       )}
 
-      <div className="pager">
-        {query.cursor !== undefined && (
-          <Link href={hrefWith(base, filters)}>Newest incidents</Link>
-        )}
-        {page?.nextCursor && (
-          <Link href={hrefWith(base, { ...filters, cursor: page.nextCursor })}>
-            Older incidents
-          </Link>
-        )}
-      </div>
+      {(query.cursor !== undefined || page?.nextCursor) && (
+        <nav className="pager" aria-label="Incident pages">
+          {query.cursor !== undefined && <Link href={hrefWith(base, filters)}>Newest incidents</Link>}
+          {page?.nextCursor && (
+            <Link href={hrefWith(base, { ...filters, cursor: page.nextCursor })}>Older incidents</Link>
+          )}
+        </nav>
+      )}
     </main>
   );
 }

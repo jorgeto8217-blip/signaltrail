@@ -101,10 +101,11 @@ export default async function EvidencePage({ params, searchParams }: Props) {
   const dividerShownByNow = query.dividerShown || divider !== null;
 
   return (
-    <main>
+    <main id="main" tabIndex={-1}>
       <nav className="breadcrumbs" aria-label="Breadcrumbs">
         <Link href="/">Workspaces</Link> /{" "}
-        <Link href={`/workspaces/${workspaceId}/incidents`}>{workspace.name}</Link> / {incident.id}
+        <Link href={`/workspaces/${workspaceId}/incidents`}>{workspace.name}</Link> /{" "}
+        <span aria-current="page">{incident.id}</span>
       </nav>
       <h1>{incident.title}</h1>
       {incident.summary !== null && <p>{incident.summary}</p>}
@@ -131,7 +132,13 @@ export default async function EvidencePage({ params, searchParams }: Props) {
         <dd>{version}</dd>
       </dl>
 
-      <Correlations answer={correlations} names={names} startedAt={incident.startedAt} />
+      <Correlations
+        answer={correlations}
+        names={names}
+        startedAt={incident.startedAt}
+        workspaceId={workspaceId}
+        onThisPage={new Set(events.map((e) => e.id))}
+      />
 
       <h2>Evidence</h2>
       <p className="muted">
@@ -139,7 +146,7 @@ export default async function EvidencePage({ params, searchParams }: Props) {
         what findings and reports cite.
       </p>
 
-      <form className="filters" method="get" action={base}>
+      <form className="filters" method="get" action={base} aria-label="Filter evidence">
         <label>
           Kind
           <select name="kind" defaultValue={query.kind ?? ""}>
@@ -178,7 +185,7 @@ export default async function EvidencePage({ params, searchParams }: Props) {
           .
         </p>
       ) : events.length === 0 ? (
-        <p>
+        <p role="status">
           {query.cursor !== undefined
             ? "No later evidence."
             : `No evidence in the window${query.kind || query.repositoryId ? " for these filters" : ""} yet.`}
@@ -215,8 +222,8 @@ export default async function EvidencePage({ params, searchParams }: Props) {
                     <td>
                       {event.repository.owner}/{event.repository.name}
                       {event.commitSha !== null && (
-                        <div className="mono" title={event.commitSha}>
-                          {shortSha(event.commitSha)}
+                        <div>
+                          <CommitLink workspaceId={workspaceId} sha={event.commitSha} />
                         </div>
                       )}
                     </td>
@@ -239,22 +246,38 @@ export default async function EvidencePage({ params, searchParams }: Props) {
         </div>
       )}
 
-      <div className="pager">
-        {query.cursor !== undefined && <Link href={hrefWith(base, filters)}>Earliest evidence</Link>}
-        {timeline?.nextCursor && (
-          <Link
-            href={hrefWith(base, {
-              ...filters,
-              cursor: timeline.nextCursor,
-              v: version,
-              started: dividerShownByNow ? 1 : undefined,
-            })}
-          >
-            Later evidence
-          </Link>
-        )}
-      </div>
+      {(query.cursor !== undefined || timeline?.nextCursor) && (
+        <nav className="pager" aria-label="Evidence pages">
+          {query.cursor !== undefined && <Link href={hrefWith(base, filters)}>Earliest evidence</Link>}
+          {timeline?.nextCursor && (
+            <Link
+              href={hrefWith(base, {
+                ...filters,
+                cursor: timeline.nextCursor,
+                v: version,
+                started: dividerShownByNow ? 1 : undefined,
+              })}
+            >
+              Later evidence
+            </Link>
+          )}
+        </nav>
+      )}
     </main>
+  );
+}
+
+/**
+ * Short SHA linking to the incidents whose evidence holds this commit. The
+ * full SHA is in the link's text for screen readers and in the search field
+ * it opens, so it doesn't depend on a hover-only tooltip.
+ */
+function CommitLink({ workspaceId, sha }: { workspaceId: string; sha: string }) {
+  return (
+    <Link className="mono" href={hrefWith(`/workspaces/${workspaceId}/incidents`, { commit: sha })} title={sha}>
+      {shortSha(sha)}
+      <span className="visually-hidden"> (commit {sha}: find incidents with this commit)</span>
+    </Link>
   );
 }
 
@@ -270,10 +293,15 @@ function Correlations({
   answer,
   names,
   startedAt,
+  workspaceId,
+  onThisPage,
 }: {
   answer: CorrelationsAnswer | null;
   names: Map<string, string>;
   startedAt: string;
+  workspaceId: string;
+  /** Evidence IDs shown in this page's timeline; only those can be jumped to. */
+  onThisPage: ReadonlySet<string>;
 }) {
   if (answer === null) {
     return (
@@ -317,9 +345,7 @@ function Correlations({
                   </strong>{" "}
                   <span className="muted">
                     ({formatOffset(c.deployment.firstStatusAt, startedAt)}, commit{" "}
-                    <span className="mono" title={c.commitSha}>
-                      {shortSha(c.commitSha)}
-                    </span>
+                    <CommitLink workspaceId={workspaceId} sha={c.commitSha} />
                     )
                   </span>
                   <p>{c.explanation}</p>
@@ -329,9 +355,15 @@ function Correlations({
                     {citedEventIds(c).map((id, i) => (
                       <span key={id}>
                         {i > 0 && ", "}
-                        <a className="mono" href={`#${id}`}>
-                          {id}
-                        </a>
+                        {onThisPage.has(id) ? (
+                          <a className="mono" href={`#${id}`}>
+                            {id}
+                          </a>
+                        ) : (
+                          <span>
+                            <span className="mono">{id}</span> (not on this page)
+                          </span>
+                        )}
                       </span>
                     ))}
                   </div>

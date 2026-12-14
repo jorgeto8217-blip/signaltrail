@@ -13,7 +13,7 @@ export default async function HomePage() {
   }
 
   return (
-    <main>
+    <main id="main" tabIndex={-1}>
       <h1>SignalTrail</h1>
       <p>Incident timelines that link every finding to its evidence.</p>
       <h2>Workspaces</h2>
