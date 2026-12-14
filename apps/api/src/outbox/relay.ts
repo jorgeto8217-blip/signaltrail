@@ -73,7 +73,8 @@ function resolveMaxAttempts(value: number | undefined): number {
 /**
  * One relay round: claims due messages, publishes them one by one in creation
  * order and records each result. A publish error puts the message back with
- * backoff until it has had `maxAttempts` attempts, then it is marked failed so
+ * backoff until it has had `maxAttempts` attempts (counted since its last
+ * requeue, see `JobRecovery`), then it is marked failed so
  * it cannot block the queue. Delivery is at least once: if the relay dies
  * after a publish but before recording it, the lease expires and the message
  * is published again with the same ID.
@@ -107,7 +108,7 @@ export async function relayOnce(store: Store, publisher: OutboxPublisher, option
     const settled = await store.recordOutboxFailure(message.id, message.attempts, {
       error: describe(error),
       now,
-      retryAt: new Date(now.getTime() + retryDelay(message.attempts)),
+      retryAt: new Date(now.getTime() + retryDelay(message.attempts - message.recovery.attemptBase)),
       maxAttempts,
     });
     if (settled === null) summary.lost += 1;

@@ -3,6 +3,7 @@ import { HttpError } from "./errors.js";
 import { registerEventRoutes } from "./routes/events.js";
 import { registerIncidentRoutes } from "./routes/incidents.js";
 import { registerInvestigationRoutes } from "./routes/investigations.js";
+import { registerRecoveryRoutes } from "./routes/recovery.js";
 import { registerRepositoryRoutes } from "./routes/repositories.js";
 import { registerWebhookRoutes } from "./routes/webhooks.js";
 import { registerWorkspaceRoutes } from "./routes/workspaces.js";
@@ -45,6 +46,7 @@ export function buildServer(options: ServerOptions) {
   registerIncidentRoutes(app, options.store);
   registerInvestigationRoutes(app, options.store, options.investigators);
   registerWebhookRoutes(app, options.store);
+  registerRecoveryRoutes(app, options.store);
 
   return app;
 }

@@ -119,6 +119,38 @@ export interface DeliveryProcessing {
   eventId: string | null;
   /** While pending after an error: not retried before this time. */
   retryAfter: Date | null;
+  /** Failed-job recovery: how often a maintainer put it back in the queue, when and who last did. */
+  recovery: JobRecovery;
+}
+
+/**
+ * Failed-job recovery. A failed delivery or outbox message can be put back
+ * in the queue by a maintainer (after the cause was fixed); it gets a fresh
+ * retry budget (`attemptBase` = attempts when it was requeued, so attempts
+ * keep counting forwards) and the requeue is recorded. Requeues are bounded.
+ */
+export interface JobRecovery {
+  /** Attempts made before the last requeue; the retry budget counts from here. */
+  attemptBase: number;
+  requeueCount: number;
+  requeuedAt: Date | null;
+  requeuedById: string | null;
+}
+
+export const MAX_REQUEUES = 20;
+
+export const noRecovery = (): JobRecovery => ({ attemptBase: 0, requeueCount: 0, requeuedAt: null, requeuedById: null });
+
+/**
+ * - requeued:      back to pending with a fresh retry budget
+ * - not_failed:    only failed jobs can be requeued (pending ones are still in the queue)
+ * - limit_reached: it was requeued `MAX_REQUEUES` times already
+ */
+export type RequeueResult<T> = { outcome: "requeued" | "not_failed" | "limit_reached"; job: T };
+
+export interface RequeueInput {
+  userId: string;
+  now: Date;
 }
 
 /** A delivery handed to the normalizer, with its exact payload bytes. */
@@ -206,6 +238,7 @@ export interface OutboxMessageRecord {
   claimedUntil: Date | null;
   publishedAt: Date | null;
   lastError: string | null;
+  recovery: JobRecovery;
 }
 
 /** The outbox message a stored event produces; written only when the event is new. */
@@ -229,8 +262,9 @@ export interface ClaimOutboxInput {
   leaseMs: number;
   limit: number;
   /**
-   * Messages that already had this many attempts are not claimed again; one
-   * whose last claim expired without a result is marked failed instead.
+   * Messages that already had this many attempts (since their last requeue)
+   * are not claimed again; one whose last claim expired without a result is
+   * marked failed instead.
    */
   maxAttempts: number;
 }
@@ -532,7 +566,7 @@ export interface Store {
   processNextDelivery(decide: (delivery: PendingDelivery) => DeliveryDecision, now: Date): Promise<DeliveryRecord | null>;
   /**
    * Counts a failed attempt: the delivery stays pending until `retryAfter`, or
-   * becomes `failed` once it has had `maxAttempts` attempts.
+   * becomes `failed` once it has had `maxAttempts` attempts since its last requeue.
    */
   recordProcessingError(
     recordId: string,
@@ -550,10 +584,25 @@ export interface Store {
    * can settle the message; returns null when that claim is no longer current.
    */
   markOutboxPublished(messageId: string, attempt: number, now: Date): Promise<OutboxMessageRecord | null>;
-  /** Records a publish error: back to pending until `retryAt`, or failed after `maxAttempts` attempts. */
+  /** Records a publish error: back to pending until `retryAt`, or failed after `maxAttempts` attempts since the last requeue. */
   recordOutboxFailure(messageId: string, attempt: number, input: OutboxFailureInput): Promise<OutboxMessageRecord | null>;
   /** Messages of a workspace, oldest first (tests and diagnostics). */
   listOutboxMessages(workspaceId: string, query: { status?: OutboxStatus; limit: number }): Promise<OutboxMessageRecord[]>;
+
+  /** A workspace's failed deliveries, oldest first. */
+  listFailedDeliveries(workspaceId: string, limit: number): Promise<DeliveryRecord[]>;
+  /**
+   * Puts a failed delivery back in the queue with a fresh retry budget (row
+   * locked, so concurrent requeues count once). Null when the workspace has no
+   * such delivery.
+   */
+  requeueDelivery(workspaceId: string, recordId: string, input: RequeueInput): Promise<RequeueResult<DeliveryRecord> | null>;
+  /** Same for a failed outbox message; it is due at once. */
+  requeueOutboxMessage(
+    workspaceId: string,
+    messageId: string,
+    input: RequeueInput,
+  ): Promise<RequeueResult<OutboxMessageRecord> | null>;
 }
 
 /** GitHub owner and repository names are case-insensitive. */

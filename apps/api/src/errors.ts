@@ -128,3 +128,18 @@ export const checkAlreadyReviewed = (current: unknown) =>
   new HttpError(409, "check_already_reviewed", "This check already has a different decision; decisions are final.", {
     current,
   });
+
+export const deliveryNotFound = () => new HttpError(404, "delivery_not_found", "Webhook delivery not found.");
+
+export const outboxMessageNotFound = () => new HttpError(404, "outbox_message_not_found", "Outbox message not found.");
+
+export const jobNotFailed = (status: string) =>
+  new HttpError(409, "job_not_failed", "Only a failed job can be requeued; this one is not failed.", { status });
+
+export const requeueLimitReached = (requeueCount: number, max: number) =>
+  new HttpError(
+    409,
+    "requeue_limit_reached",
+    "This job was requeued as often as allowed; it stays failed.",
+    { requeueCount, max },
+  );

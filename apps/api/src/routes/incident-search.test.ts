@@ -133,7 +133,8 @@ describe("searching incidents by commit", () => {
     await create("Checkout only", { repositoryIds: [checkout] });
     await create("Docs, window after its deployment", { repositoryIds: [docs], lookbackMinutes: 0 });
 
-    expect(await search(`commitSha=${CHECKOUT_SHA}`)).toEqual(["Both repositories", "Checkout only"]);
+    // Both start at the same time, so their order follows their random IDs.
+    expect((await search(`commitSha=${CHECKOUT_SHA}`)).sort()).toEqual(["Both repositories", "Checkout only"]);
     // The docs commit's events (14:05:40, 14:14:00) are before the third incident's window.
     expect(await search(`commitSha=${DOCS_SHA}`)).toEqual(["Both repositories"]);
     expect(await search(`commitSha=${UNKNOWN_SHA}`)).toEqual([]);

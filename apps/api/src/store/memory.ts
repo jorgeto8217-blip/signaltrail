@@ -8,6 +8,10 @@ import {
   repositoryKey,
   DeliveryProcessingError,
   settleDelivery,
+  MAX_REQUEUES,
+  noRecovery,
+  type JobRecovery,
+  type RequeueInput,
   eventRecordedMessage,
   type ClaimOutboxInput,
   type OutboxFailureInput,
@@ -404,6 +408,7 @@ export class MemoryStore implements Store {
         claimedUntil: null,
         publishedAt: null,
         lastError: null,
+        recovery: noRecovery(),
       };
       this.outbox.set(message.id, message);
       return { outcome: "created" };
@@ -451,7 +456,15 @@ export class MemoryStore implements Store {
         receivedAt,
         lastReceivedAt: receivedAt,
         receiveCount: 1,
-        processing: { status: "pending", attempts: 0, processedAt: null, note: null, eventId: null, retryAfter: null },
+        processing: {
+          status: "pending",
+          attempts: 0,
+          processedAt: null,
+          note: null,
+          eventId: null,
+          retryAfter: null,
+          recovery: noRecovery(),
+        },
       };
       this.deliveries.set(key, delivery);
       this.payloads.set(delivery.id, Buffer.from(payload));
@@ -509,6 +522,7 @@ export class MemoryStore implements Store {
           : null;
       const settled = settleDelivery(decision, stored);
       next.processing = {
+        ...next.processing,
         ...settled,
         attempts: next.processing.attempts + 1,
         processedAt: now,
@@ -529,12 +543,14 @@ export class MemoryStore implements Store {
     const delivery = [...this.deliveries.values()].find((d) => d.id === recordId);
     if (delivery === undefined || delivery.processing.status !== "pending") return null;
     const attempts = delivery.processing.attempts + 1;
-    const giveUp = attempts >= input.maxAttempts;
+    const used = attempts - delivery.processing.recovery.attemptBase;
+    const giveUp = used >= input.maxAttempts;
     delivery.processing = {
+      ...delivery.processing,
       status: giveUp ? "failed" : "pending",
       attempts,
       processedAt: giveUp ? input.now : null,
-      note: giveUp ? `gave up after ${attempts} attempts: ${input.note}` : input.note,
+      note: giveUp ? `gave up after ${used} attempts: ${input.note}` : input.note,
       eventId: null,
       retryAfter: giveUp ? null : input.retryAfter,
     };
@@ -545,11 +561,12 @@ export class MemoryStore implements Store {
     const now = input.now.getTime();
     const messages = [...this.outbox.values()].sort(compareOutbox);
     for (const m of messages) {
-      if (m.status === "pending" && m.attempts >= input.maxAttempts && m.claimedUntil !== null && m.claimedUntil.getTime() <= now) {
+      const used = m.attempts - m.recovery.attemptBase;
+      if (m.status === "pending" && used >= input.maxAttempts && m.claimedUntil !== null && m.claimedUntil.getTime() <= now) {
         m.status = "failed";
         m.claimedUntil = null;
         m.lastError = clipError(
-          `claim expired without a result after ${m.attempts} attempts${m.lastError === null ? "" : `: ${m.lastError}`}`,
+          `claim expired without a result after ${used} attempts${m.lastError === null ? "" : `: ${m.lastError}`}`,
         );
       }
     }
@@ -558,7 +575,7 @@ export class MemoryStore implements Store {
         (m) =>
           m.status === "pending" &&
           m.availableAt.getTime() <= now &&
-          m.attempts < input.maxAttempts &&
+          m.attempts - m.recovery.attemptBase < input.maxAttempts &&
           (m.claimedUntil === null || m.claimedUntil.getTime() <= now),
       )
       .slice(0, input.limit);
@@ -579,10 +596,11 @@ export class MemoryStore implements Store {
   async recordOutboxFailure(messageId: string, attempt: number, input: OutboxFailureInput) {
     const m = this.outbox.get(messageId);
     if (m === undefined || m.status !== "pending" || m.attempts !== attempt) return null;
-    const giveUp = attempt >= input.maxAttempts;
+    const used = attempt - m.recovery.attemptBase;
+    const giveUp = used >= input.maxAttempts;
     Object.assign(m, {
       status: giveUp ? "failed" : "pending",
-      lastError: clipError(giveUp ? `gave up after ${attempt} attempts: ${input.error}` : input.error),
+      lastError: clipError(giveUp ? `gave up after ${used} attempts: ${input.error}` : input.error),
       claimedUntil: null,
       availableAt: giveUp ? input.now : input.retryAt,
     });
@@ -596,6 +614,53 @@ export class MemoryStore implements Store {
       .slice(0, query.limit)
       .map(copyOutbox);
   }
+
+  async listFailedDeliveries(workspaceId: string, limit: number) {
+    return [...this.deliveries.values()]
+      .filter((d) => d.workspaceId === workspaceId && d.processing.status === "failed")
+      .sort(compareDeliveries)
+      .slice(0, limit)
+      .map(copyDelivery);
+  }
+
+  async requeueDelivery(workspaceId: string, recordId: string, input: RequeueInput) {
+    const d = [...this.deliveries.values()].find((x) => x.id === recordId && x.workspaceId === workspaceId);
+    if (d === undefined) return null;
+    const refusal = requeueRefusal(d.processing.status, d.processing.recovery);
+    if (refusal !== null) return { outcome: refusal, job: copyDelivery(d) };
+    d.processing = {
+      ...d.processing,
+      status: "pending",
+      processedAt: null,
+      retryAfter: null,
+      eventId: null,
+      recovery: requeued(d.processing.attempts, d.processing.recovery, input),
+    };
+    return { outcome: "requeued" as const, job: copyDelivery(d) };
+  }
+
+  async requeueOutboxMessage(workspaceId: string, messageId: string, input: RequeueInput) {
+    const m = this.outbox.get(messageId);
+    if (m === undefined || m.workspaceId !== workspaceId) return null;
+    const refusal = requeueRefusal(m.status, m.recovery);
+    if (refusal !== null) return { outcome: refusal, job: copyOutbox(m) };
+    Object.assign(m, {
+      status: "pending",
+      availableAt: input.now,
+      claimedUntil: null,
+      recovery: requeued(m.attempts, m.recovery, input),
+    });
+    return { outcome: "requeued" as const, job: copyOutbox(m) };
+  }
+}
+
+function requeueRefusal(status: string, recovery: JobRecovery): "not_failed" | "limit_reached" | null {
+  if (status !== "failed") return "not_failed";
+  return recovery.requeueCount >= MAX_REQUEUES ? "limit_reached" : null;
+}
+
+function requeued(attempts: number, recovery: JobRecovery, input: RequeueInput): JobRecovery {
+  return { attemptBase: attempts, requeueCount: recovery.requeueCount + 1, requeuedAt: input.now, requeuedById: input.userId };
 }
 
 function copyOutbox(m: OutboxMessageRecord): OutboxMessageRecord {
@@ -611,7 +676,7 @@ function clipError(error: string): string {
 }
 
 function copyDelivery(d: DeliveryRecord): DeliveryRecord {
-  return { ...d, processing: { ...d.processing } };
+  return { ...d, processing: { ...d.processing, recovery: { ...d.processing.recovery } } };
 }
 
 /** Ascending (receivedAt, id), ids compared bytewise. */
