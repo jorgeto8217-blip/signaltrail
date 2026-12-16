@@ -6,6 +6,7 @@ import {
   type PendingDelivery,
   type Store,
 } from "../store/types.js";
+import type { Telemetry } from "../obs/telemetry.js";
 import { normalizeGithubDelivery } from "./github.js";
 
 export interface ProcessorOptions {
@@ -14,6 +15,8 @@ export interface ProcessorOptions {
   /** Delay before retry n (1-based); defaults to 2^n seconds, at most 5 minutes. */
   retryDelayMs?: (attempt: number) => number;
   clock?: () => Date;
+  /** Spans (`delivery.process`) and processing/ingest metrics; nothing is recorded without it. */
+  telemetry?: Telemetry;
 }
 
 export interface DrainSummary {
@@ -52,21 +55,61 @@ export async function processOne(
   store: Store,
   options: ProcessorOptions = {},
 ): Promise<{ delivery: DeliveryRecord; retried: boolean } | null> {
-  const now = (options.clock ?? (() => new Date()))();
+  const clock = options.clock ?? (() => new Date());
+  const now = clock();
+  const telemetry = options.telemetry;
+  const span = telemetry?.tracer.startSpan("delivery.process");
+  let result: { delivery: DeliveryRecord; retried: boolean } | null;
   try {
-    const delivery = await store.processNextDelivery(decideDelivery, now);
-    return delivery === null ? null : { delivery, retried: false };
+    try {
+      const delivery = await store.processNextDelivery(decideDelivery, now);
+      result = delivery === null ? null : { delivery, retried: false };
+    } catch (error) {
+      if (!(error instanceof DeliveryProcessingError)) throw error;
+      span?.setAttributes({ "error.type": error.name });
+      const delivery = await store.recordProcessingError(error.recordId, {
+        note: clip(error.message),
+        now,
+        maxAttempts: options.maxAttempts ?? 5,
+        retryAfter: new Date(now.getTime() + (options.retryDelayMs ?? defaultRetryDelay)(error.previousAttempts + 1)),
+      });
+      result = delivery === null ? null : { delivery, retried: delivery.processing.status === "pending" };
+    }
   } catch (error) {
-    if (!(error instanceof DeliveryProcessingError)) throw error;
-    const delivery = await store.recordProcessingError(error.recordId, {
-      note: clip(error.message),
-      now,
-      maxAttempts: options.maxAttempts ?? 5,
-      retryAfter: new Date(now.getTime() + (options.retryDelayMs ?? defaultRetryDelay)(error.previousAttempts + 1)),
-    });
-    if (delivery === null) return null;
-    return { delivery, retried: delivery.processing.status === "pending" };
+    span?.fail(error).end();
+    throw error;
   }
+  if (span === undefined || telemetry === undefined) return result;
+  // Polls that found nothing are not worth a span.
+  if (result === null) return result;
+  recordProcessing(telemetry, result, clock());
+  const { delivery } = result;
+  span
+    .setAttributes({
+      "workspace.id": delivery.workspaceId,
+      "repository.id": delivery.repositoryId,
+      "webhook.record_id": delivery.id,
+      "webhook.event": delivery.event,
+      "delivery.outcome": result.retried ? "retried" : delivery.processing.status,
+      "delivery.attempts": delivery.processing.attempts,
+    })
+    .setAttributes(delivery.processing.eventId === null ? {} : { "event.id": delivery.processing.eventId });
+  if (result.retried || delivery.processing.status === "failed") span.fail();
+  span.end();
+  return result;
+}
+
+function recordProcessing(telemetry: Telemetry, result: { delivery: DeliveryRecord; retried: boolean }, now: Date): void {
+  const { metrics } = telemetry;
+  const status = result.delivery.processing.status;
+  if (result.retried || status === "pending") {
+    metrics.deliveriesProcessed.inc({ outcome: "retried" });
+    return;
+  }
+  metrics.deliveriesProcessed.inc({ outcome: status });
+  metrics.deliveryLag.observe({}, Math.max(0, now.getTime() - result.delivery.receivedAt.getTime()) / 1000);
+  if (status === "normalized") metrics.ingestedEvents.inc({ path: "worker", outcome: "created" });
+  if (status === "duplicate") metrics.ingestedEvents.inc({ path: "worker", outcome: "duplicate" });
 }
 
 /**

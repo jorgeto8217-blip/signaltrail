@@ -12,7 +12,7 @@ export const people = {
 
 export type Person = keyof typeof people;
 
-export function setup(options: Pick<ServerOptions, "investigators"> = {}) {
+export function setup(options: Pick<ServerOptions, "investigators" | "telemetry"> = {}) {
   const store = new MemoryStore();
   for (const { token, ...user } of Object.values(people)) store.addUser(user, hashToken(token));
   const app = buildServer({ logger: false, store, ...options });

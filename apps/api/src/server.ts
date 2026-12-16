@@ -8,6 +8,7 @@ import { registerRepositoryRoutes } from "./routes/repositories.js";
 import { registerWebhookRoutes } from "./routes/webhooks.js";
 import { registerWorkspaceRoutes } from "./routes/workspaces.js";
 import type { Investigator } from "./investigator/mock.js";
+import { createTelemetry, registerTelemetry, type Telemetry } from "./obs/telemetry.js";
 import type { Store } from "./store/types.js";
 
 export interface ServerOptions {
@@ -15,10 +16,14 @@ export interface ServerOptions {
   store: Store;
   /** Investigators by request name; the deterministic mock by default. */
   investigators?: Record<"mock", Investigator>;
+  /** Tracer, metrics and the /metrics token; spans are dropped and /metrics is off by default. */
+  telemetry?: Telemetry;
 }
 
 export function buildServer(options: ServerOptions) {
   const app = Fastify({ logger: options.logger ?? true, bodyLimit: 64 * 1024 });
+  const telemetry = options.telemetry ?? createTelemetry();
+  registerTelemetry(app, telemetry);
 
   app.setErrorHandler((error: FastifyError | HttpError, request, reply) => {
     if (error instanceof HttpError) {
@@ -42,10 +47,10 @@ export function buildServer(options: ServerOptions) {
   app.get("/health", async () => ({ status: "ok", service: "signaltrail-api" }));
   registerWorkspaceRoutes(app, options.store);
   registerRepositoryRoutes(app, options.store);
-  registerEventRoutes(app, options.store);
+  registerEventRoutes(app, options.store, telemetry);
   registerIncidentRoutes(app, options.store);
   registerInvestigationRoutes(app, options.store, options.investigators);
-  registerWebhookRoutes(app, options.store);
+  registerWebhookRoutes(app, options.store, telemetry);
   registerRecoveryRoutes(app, options.store);
 
   return app;
