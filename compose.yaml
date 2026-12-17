@@ -30,6 +30,77 @@ services:
       timeout: 3s
       retries: 10
 
+  # Application containers (`docker compose --profile app up -d --wait`, or
+  # `pnpm app:up`). Images come from the root Dockerfile. `migrate` applies the
+  # migrations and, unless SIGNALTRAIL_SEED_DEMO=0, loads the synthetic demo
+  # workspaces and prints fresh demo API tokens (`docker compose logs migrate`).
+  # Put one of them in SIGNALTRAIL_API_TOKEN for the web container.
+  migrate:
+    profiles: ["app"]
+    build:
+      context: .
+      target: api
+    image: signaltrail-api:local
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-signaltrail}:${POSTGRES_PASSWORD:-signaltrail}@postgres:5432/${POSTGRES_DB:-signaltrail}?schema=public
+      SIGNALTRAIL_SEED_DEMO: ${SIGNALTRAIL_SEED_DEMO:-1}
+    command:
+      - sh
+      - -c
+      - node_modules/.bin/prisma migrate deploy && if [ "$$SIGNALTRAIL_SEED_DEMO" = "1" ]; then NODE_ENV=development node dist/seed.js; fi
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    profiles: ["app"]
+    image: signaltrail-api:local
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-signaltrail}:${POSTGRES_PASSWORD:-signaltrail}@postgres:5432/${POSTGRES_DB:-signaltrail}?schema=public
+      TRACE_EXPORT: ${TRACE_EXPORT:-none}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+    ports:
+      - "127.0.0.1:${API_PORT:-4000}:4000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  worker:
+    profiles: ["app"]
+    image: signaltrail-api:local
+    command: ["node", "dist/worker.js"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-signaltrail}:${POSTGRES_PASSWORD:-signaltrail}@postgres:5432/${POSTGRES_DB:-signaltrail}?schema=public
+      OUTBOX_PUBLISH_URL: ${OUTBOX_PUBLISH_URL:-}
+      OUTBOX_PUBLISH_TOKEN: ${OUTBOX_PUBLISH_TOKEN:-}
+      OUTBOX_MAX_ATTEMPTS: ${OUTBOX_MAX_ATTEMPTS:-8}
+      TRACE_EXPORT: ${TRACE_EXPORT:-none}
+    # The worker serves no HTTP by default, so the image's API health check does not apply.
+    healthcheck:
+      disable: true
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  web:
+    profiles: ["app"]
+    build:
+      context: .
+      target: web
+    image: signaltrail-web:local
+    environment:
+      SIGNALTRAIL_API_URL: http://api:4000
+      SIGNALTRAIL_API_TOKEN: ${SIGNALTRAIL_API_TOKEN:-}
+    ports:
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   postgres-data:
   redis-data:

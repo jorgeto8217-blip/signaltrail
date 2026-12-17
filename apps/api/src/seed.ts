@@ -19,7 +19,9 @@ import { webhookPath } from "./routes/webhooks.js";
 import { PrismaStore } from "./store/prisma.js";
 import { repositoryKey } from "./store/types.js";
 
-const fixtureUrl = new URL("../../../packages/contracts/fixtures/checkout-outage.json", import.meta.url);
+// Resolved through the contracts package, so the seed also runs from the
+// deployed API bundle in the container image, where the repository layout is gone.
+const fixtureUrl = new URL(import.meta.resolve("@signaltrail/contracts/fixtures/checkout-outage.json"));
 
 if (process.env.NODE_ENV === "production") {
   console.error("Refusing to seed demo users when NODE_ENV=production.");

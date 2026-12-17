@@ -13,6 +13,8 @@
     "test": "pnpm -r test",
     "deps:up": "docker compose up -d --wait",
     "deps:down": "docker compose down",
+    "app:up": "docker compose --profile app up -d --build --wait api worker web",
+    "app:down": "docker compose --profile app down",
     "db:deploy": "pnpm --filter @signaltrail/api db:deploy",
     "db:seed": "pnpm --filter @signaltrail/api db:seed",
     "worker": "pnpm --filter @signaltrail/api worker",
