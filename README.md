@@ -73,7 +73,7 @@ flowchart LR
 | Week 3 | **Incidents & rules** — Add incident API, paginate incident timelines, add evidence view, match deploys by exact SHA, add time-window rules with provenance | ✅ Done |
 | Week 4 | **Investigator & review** — Add mock investigator with bounded evidence, validate citations, add review decisions and permissions, record review history | ✅ Done |
 | Week 5 | **Search & reliability** — Add incident search, add outbox with bounded retries, recover failed jobs | ✅ Done |
-| Week 6 | **Release** — Add traces and ingest metrics, add benchmarks and tenant-isolation tests, package containers and write runbooks, add end-to-end tests, demo assets and release notes | Planned |
+| Week 6 | **Release** — Add traces and ingest metrics, add benchmarks and tenant-isolation tests, package containers and write runbooks, add end-to-end tests, demo assets and release notes | ✅ Done |
 
 ## Getting started
 
@@ -138,11 +138,15 @@ The pages work with the keyboard alone: a skip link leads to the main content, e
 
 `pnpm --filter @signaltrail/api bench` loads a seeded synthetic history (10,171 events by default) through the API and times ingest, redelivery, webhooks and the worker, timeline paging, correlations, investigations and search, in memory or on PostgreSQL with `BENCH_DATABASE_URL`; the same seed always produces the same data set (checked by a digest in the output). `apps/api/src/routes/tenant-isolation.test.ts` probes every workspace route with another workspace's real IDs and checks that nothing is read or written. Method, results and findings: [docs/benchmarks.md](docs/benchmarks.md).
 
+### Demo, end-to-end tests and release notes
+
+[docs/demo.md](docs/demo.md) walks through both release demos by hand with `curl`: replay the checkout outage, open its deployment and failed check, compare the exact-commit match with the time-only association, reject a suggested check of a mock report, then send a signed webhook several times and see one event. `pnpm e2e` (with `DATABASE_URL` pointing at a database of its own) builds everything and runs the same steps against the built API, worker and web app; CI runs it twice on one database. Details: [e2e/README.md](e2e/README.md). What this release contains and its known limits: [CHANGELOG.md](CHANGELOG.md).
+
 ### Containers
 
 The root `Dockerfile` builds two images: `api` (the API by default; the same image runs the worker, the migrations and the demo seed) and `web` (the Next.js standalone server). `pnpm app:up` builds them and starts PostgreSQL, a one-off `migrate` container (migrations, then the synthetic demo data unless `SIGNALTRAIL_SEED_DEMO=0`), the API on 127.0.0.1:4000, the worker and the web app on 127.0.0.1:3000; `docker compose logs migrate` shows the demo tokens. Both images run as a non-root user and have a `GET /health` health check. Configuration, start order and upgrades: [docs/operations/deployment.md](docs/operations/deployment.md); failed jobs, a stuck worker, failed migrations, backups and leaked credentials: [docs/operations/recovery.md](docs/operations/recovery.md).
 
-CI (`.github/workflows/ci.yml`) runs the same steps on every push to `main` and every pull request: a frozen-lockfile install, typecheck, tests, fixture validation and build, a job that starts the Compose stack and checks PostgreSQL and Redis respond, and a `containers` job that builds both images, starts the `app` profile and checks health, the demo incident page, a one-off worker run and that a second migrate + seed run stores nothing new.
+CI (`.github/workflows/ci.yml`) runs the same steps on every push to `main` and every pull request: a frozen-lockfile install, typecheck, tests, fixture validation and build, a job that starts the Compose stack and checks PostgreSQL and Redis respond, an `e2e` job that runs the end-to-end walkthrough twice on PostgreSQL, and a `containers` job that builds both images, starts the `app` profile and checks health, the demo incident page, a one-off worker run and that a second migrate + seed run stores nothing new.
 
 ### Layout
 
@@ -151,3 +155,4 @@ CI (`.github/workflows/ci.yml`) runs the same steps on every push to `main` and 
 | `apps/web` | Next.js UI: workspaces, incidents and the incident evidence view |
 | `apps/api` | Fastify API and the normalization worker (`src/worker.ts`); both use the same Prisma schema |
 | `packages/contracts` | Normalized event contract (Zod), stable timeline ordering and the synthetic `checkout-outage` fixture |
+| `e2e` | End-to-end walkthrough of the release demos against the built apps and PostgreSQL (`pnpm e2e`) |

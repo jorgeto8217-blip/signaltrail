@@ -1,0 +1,16 @@
+{
+  "name": "@signaltrail/e2e",
+  "private": true,
+  "version": "0.0.0",
+  "description": "End-to-end walkthrough of the built API, worker and web app against PostgreSQL",
+  "type": "module",
+  "scripts": {
+    "e2e": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "typescript": "^5.6.3",
+    "vitest": "^2.1.5"
+  }
+}
