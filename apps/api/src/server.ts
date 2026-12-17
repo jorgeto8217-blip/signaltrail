@@ -20,8 +20,30 @@ export interface ServerOptions {
   telemetry?: Telemetry;
 }
 
+export interface RouteEntry {
+  method: string;
+  url: string;
+}
+
+const inventories = new WeakMap<object, RouteEntry[]>();
+
+/**
+ * Every route the server registered (HEAD routes Fastify adds for GETs left
+ * out), so tests can check that each one is covered by an access rule.
+ */
+export function routeInventory(app: object): RouteEntry[] {
+  return [...(inventories.get(app) ?? [])];
+}
+
 export function buildServer(options: ServerOptions) {
   const app = Fastify({ logger: options.logger ?? true, bodyLimit: 64 * 1024 });
+  const routes: RouteEntry[] = [];
+  inventories.set(app, routes);
+  app.addHook("onRoute", (route) => {
+    for (const method of [route.method].flat()) {
+      if (method !== "HEAD") routes.push({ method, url: route.url });
+    }
+  });
   const telemetry = options.telemetry ?? createTelemetry();
   registerTelemetry(app, telemetry);
 

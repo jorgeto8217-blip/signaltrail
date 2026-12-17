@@ -136,6 +136,8 @@ The web app (`apps/web`) renders on the server and reads the API with `SIGNALTRA
 
 The pages work with the keyboard alone: a skip link leads to the main content, every short commit SHA is a link to the incidents with that commit (its full SHA is in the link text for screen readers), cited evidence IDs jump to their timeline row when it is on the page, and status changes (empty results, stale page links, a changed incident) are announced. `pnpm --filter @signaltrail/web test` renders every page state in jsdom and runs axe-core (WCAG 2.1 A/AA and best practices) plus keyboard checks on it; colour contrast is checked on the palette in `globals.css`, since jsdom has no layout.
 
+`pnpm --filter @signaltrail/api bench` loads a seeded synthetic history (10,171 events by default) through the API and times ingest, redelivery, webhooks and the worker, timeline paging, correlations, investigations and search, in memory or on PostgreSQL with `BENCH_DATABASE_URL`; the same seed always produces the same data set (checked by a digest in the output). `apps/api/src/routes/tenant-isolation.test.ts` probes every workspace route with another workspace's real IDs and checks that nothing is read or written. Method, results and findings: [docs/benchmarks.md](docs/benchmarks.md).
+
 CI (`.github/workflows/ci.yml`) runs the same steps on every push to `main` and every pull request: a frozen-lockfile install, typecheck, tests, fixture validation and build, plus a job that starts the Compose stack and checks PostgreSQL and Redis respond.
 
 | Path | Purpose |
