@@ -5,6 +5,7 @@ import { requireMembership } from "../auth/guard.js";
 import { canonicalEvent, decodeCursor, encodeCursor, eventFingerprint } from "../events/canonical.js";
 import { eventNotFound, invalidCursor, invalidEvents, invalidRequest } from "../errors.js";
 import { looksLikeId } from "../ids.js";
+import type { Telemetry } from "../obs/telemetry.js";
 import type { EventRecord, InsertEventResult, RepositoryRecord, Store } from "../store/types.js";
 import { parseBody } from "./validation.js";
 
@@ -80,7 +81,9 @@ async function checkEvents(store: Store, workspaceId: string, events: Normalized
   return repositoryIds;
 }
 
-export function registerEventRoutes(app: FastifyInstance, store: Store): void {
+export function registerEventRoutes(app: FastifyInstance, store: Store, telemetry: Telemetry): void {
+  const { tracer, metrics } = telemetry;
+
   app.post<{ Params: WsParams }>(
     "/v1/workspaces/:workspaceId/events",
     { bodyLimit: 1024 * 1024 },
@@ -93,16 +96,35 @@ export function registerEventRoutes(app: FastifyInstance, store: Store): void {
       // One event at a time, in request order: each insert is atomic on its
       // own, and a retried request yields "duplicate" for what was stored.
       const results: ({ id: string } & InsertEventResult)[] = [];
-      for (const [i, event] of events.entries()) {
-        const result = await store.insertEvent({
-          event,
-          repositoryId: repositoryIds[i]!,
-          fingerprint: eventFingerprint(event),
-        });
-        results.push({ id: event.id, ...result });
-      }
-
       const count = (outcome: InsertEventResult["outcome"]) => results.filter((r) => r.outcome === outcome).length;
+      await tracer.inSpan(
+        "events.store",
+        request.span,
+        async (span) => {
+          try {
+            for (const [i, event] of events.entries()) {
+              const result = await store.insertEvent({
+                event,
+                repositoryId: repositoryIds[i]!,
+                fingerprint: eventFingerprint(event),
+              });
+              results.push({ id: event.id, ...result });
+            }
+          } finally {
+            // Events stored before a failure stay stored, so they are counted either way.
+            for (const outcome of ["created", "duplicate", "conflict"] as const) {
+              metrics.ingestedEvents.inc({ path: "api", outcome }, count(outcome));
+            }
+            span.setAttributes({
+              "events.created": count("created"),
+              "events.duplicate": count("duplicate"),
+              "events.conflict": count("conflict"),
+            });
+          }
+        },
+        { "workspace.id": workspaceId, "events.offered": events.length },
+      );
+      metrics.ingestBatchSize.observe({}, events.length);
       return {
         data: { created: count("created"), duplicate: count("duplicate"), conflict: count("conflict"), results },
       };

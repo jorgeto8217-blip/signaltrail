@@ -1,3 +1,5 @@
+import type { Telemetry } from "../obs/telemetry.js";
+import { formatTraceparent, type TraceContext } from "../obs/trace.js";
 import type { OutboxMessageRecord, OutboxTopic, Store } from "../store/types.js";
 
 /** What a publisher receives. `id` is stable across attempts: consumers dedupe by it. */
@@ -14,7 +16,8 @@ export interface OutboxEnvelope {
 /** Hands a message to the queue or downstream system; throws when it was not accepted. */
 export interface OutboxPublisher {
   readonly name: string;
-  publish(message: OutboxEnvelope): Promise<void>;
+  /** `trace` is the publish span, for publishers that can pass it on (HTTP sends `traceparent`). */
+  publish(message: OutboxEnvelope, trace?: TraceContext): Promise<void>;
 }
 
 export interface RelayOptions {
@@ -27,6 +30,8 @@ export interface RelayOptions {
   /** Messages claimed per round. */
   batchSize?: number;
   clock?: () => Date;
+  /** Spans (`outbox.relay`, `outbox.publish`) and outbox metrics; nothing is recorded without it. */
+  telemetry?: Telemetry;
 }
 
 export interface RelaySummary {
@@ -91,19 +96,47 @@ export async function relayOnce(store: Store, publisher: OutboxPublisher, option
     maxAttempts,
   });
   summary.claimed = claimed.length;
-  for (const message of claimed) {
+  if (claimed.length === 0) return summary;
+
+  const telemetry = options.telemetry;
+  const round = telemetry?.tracer.startSpan("outbox.relay", null, { "outbox.claimed": claimed.length, "outbox.publisher": publisher.name });
+  try {
+    for (const message of claimed) {
+      const span = telemetry?.tracer.startSpan("outbox.publish", round, {
+        "outbox.message_id": message.id,
+        "workspace.id": message.workspaceId,
+        "outbox.topic": message.topic,
+        "outbox.attempt": message.attempts,
+      });
+      const outcome = await publishOne(message, span?.context);
+      telemetry?.metrics.outboxMessages.inc({ outcome });
+      summary[outcome] += 1;
+      if (span !== undefined) {
+        span.setAttributes({ "outbox.outcome": outcome });
+        if (outcome !== "published") span.fail();
+        span.end();
+      }
+    }
+  } catch (error) {
+    round?.fail(error);
+    throw error;
+  } finally {
+    round?.setAttributes({ "outbox.published": summary.published, "outbox.retried": summary.retried, "outbox.failed": summary.failed, "outbox.lost": summary.lost });
+    round?.end();
+  }
+  return summary;
+
+  async function publishOne(message: OutboxMessageRecord, trace: TraceContext | undefined): Promise<"published" | "retried" | "failed" | "lost"> {
     let error: unknown = null;
     try {
-      await publisher.publish(toEnvelope(message));
+      await publisher.publish(toEnvelope(message), trace);
     } catch (caught) {
       error = caught ?? new Error("publish failed");
     }
     const now = clock();
     if (error === null) {
       const settled = await store.markOutboxPublished(message.id, message.attempts, now);
-      if (settled === null) summary.lost += 1;
-      else summary.published += 1;
-      continue;
+      return settled === null ? "lost" : "published";
     }
     const settled = await store.recordOutboxFailure(message.id, message.attempts, {
       error: describe(error),
@@ -111,11 +144,9 @@ export async function relayOnce(store: Store, publisher: OutboxPublisher, option
       retryAt: new Date(now.getTime() + retryDelay(message.attempts - message.recovery.attemptBase)),
       maxAttempts,
     });
-    if (settled === null) summary.lost += 1;
-    else if (settled.status === "failed") summary.failed += 1;
-    else summary.retried += 1;
+    if (settled === null) return "lost";
+    return settled.status === "failed" ? "failed" : "retried";
   }
-  return summary;
 }
 
 /** Relay rounds until nothing is due (messages waiting for a retry are not due) or `limit` messages were claimed. */
@@ -161,11 +192,12 @@ export class HttpPublisher implements OutboxPublisher {
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new TypeError("the outbox URL must be http(s)");
   }
 
-  async publish(message: OutboxEnvelope): Promise<void> {
+  async publish(message: OutboxEnvelope, trace?: TraceContext): Promise<void> {
     const headers: Record<string, string> = {
       "content-type": "application/json",
       "idempotency-key": message.id,
     };
+    if (trace !== undefined) headers.traceparent = formatTraceparent(trace);
     if (this.options.token !== undefined) headers.authorization = `Bearer ${this.options.token}`;
     const response = await (this.options.fetch ?? fetch)(this.url, {
       method: "POST",

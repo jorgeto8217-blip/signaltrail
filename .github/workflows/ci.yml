@@ -44,6 +44,47 @@ jobs:
         env:
           NEXT_TELEMETRY_DISABLED: "1"
 
+  e2e:
+    name: End-to-end walkthrough
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16.6-alpine
+        env:
+          POSTGRES_USER: signaltrail
+          POSTGRES_PASSWORD: signaltrail
+          POSTGRES_DB: signaltrail_e2e
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U signaltrail -d signaltrail_e2e"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://signaltrail:signaltrail@127.0.0.1:5432/signaltrail_e2e?schema=public
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and run the walkthrough
+        run: pnpm e2e
+
+      # A second run on the same database: migrations, seed and demos must be repeatable.
+      - name: Run the walkthrough again
+        run: pnpm --filter @signaltrail/e2e e2e
+
   compose:
     name: Compose stack
     runs-on: ubuntu-latest
@@ -65,3 +106,44 @@ jobs:
       - name: Stop stack
         if: always()
         run: docker compose down -v
+
+  containers:
+    name: Container images
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build images
+        run: docker compose --profile app build
+
+      - name: Start PostgreSQL, migrations, API and worker
+        run: docker compose --profile app up -d --wait api worker
+
+      - name: Start web with a demo token
+        run: |
+          token=$(docker compose --profile app logs --no-log-prefix migrate | awk '/vera.viewer@example.test/ {print $2}' | tail -n 1)
+          test -n "$token"
+          echo "::add-mask::$token"
+          echo "DEMO_TOKEN=$token" >> "$GITHUB_ENV"
+          # --no-deps: starting web must not rerun migrate (a new seed run would revoke the token).
+          SIGNALTRAIL_API_TOKEN="$token" docker compose --profile app up -d --wait --no-deps web
+
+      - name: Smoke checks
+        run: |
+          curl -fsS http://127.0.0.1:4000/health
+          curl -fsS http://127.0.0.1:3000/health
+          curl -fsS -H "authorization: Bearer $DEMO_TOKEN" http://127.0.0.1:4000/v1/workspaces | grep -q '"ws_demo"'
+          curl -fsS http://127.0.0.1:3000/workspaces/ws_demo/incidents/inc_demo_checkout_outage | grep -q 'Exact commit matches'
+          docker compose --profile app run --rm worker node dist/worker.js --once | grep -q 'relayed outbox messages'
+          # Migrations and the demo seed are idempotent: a second run stores nothing new.
+          docker compose --profile app run --rm migrate | tee /tmp/reseed.log
+          grep -q '0 created, 8 already stored, 0 conflicting' /tmp/reseed.log
+
+      - name: Container logs
+        if: failure()
+        run: docker compose --profile app logs
+
+      - name: Stop
+        if: always()
+        run: docker compose --profile app down -v

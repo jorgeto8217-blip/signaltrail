@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { requireMembership } from "../auth/guard.js";
 import {
   deliveryConflict,
+  HttpError,
   invalidCursor,
   invalidRequest,
   invalidSignature,
@@ -12,6 +13,9 @@ import {
   repositoryNotFound,
 } from "../errors.js";
 import { looksLikeId, newId } from "../ids.js";
+import { webhookEventLabel, WEBHOOK_OUTCOMES } from "../obs/metrics.js";
+import type { Telemetry } from "../obs/telemetry.js";
+import type { Span } from "../obs/trace.js";
 import { repositoryKey, type DeliveryCursor, type DeliveryRecord, type JobRecovery, type Store } from "../store/types.js";
 import { verifySignature } from "../webhooks/signature.js";
 
@@ -93,7 +97,89 @@ function header(value: string | string[] | undefined): string | undefined {
  * the only credential, so it is checked before the body is parsed or any
  * header is trusted.
  */
-export function registerWebhookRoutes(app: FastifyInstance, store: Store): void {
+type WebhookOutcome = (typeof WEBHOOK_OUTCOMES)[number];
+
+/** The metrics outcome for an error the receiver answered with. */
+function errorOutcome(error: unknown): WebhookOutcome {
+  if (!(error instanceof HttpError)) return "error";
+  if (error.code === "delivery_conflict") return "conflict";
+  return (WEBHOOK_OUTCOMES as readonly string[]).includes(error.code) ? (error.code as WebhookOutcome) : "error";
+}
+
+export function registerWebhookRoutes(app: FastifyInstance, store: Store, telemetry: Telemetry): void {
+  const { tracer, metrics } = telemetry;
+
+  /** Checks, then stores, one delivery; `verified` learns the event name once the signature holds. */
+  async function receive(
+    request: FastifyRequest<{ Params: HookParams; Body: Buffer }>,
+    span: Span,
+    verified: (event: string) => void,
+  ) {
+    const { repositoryId } = request.params;
+    const target = looksLikeId("repo", repositoryId) ? await store.findWebhookTarget(repositoryId) : null;
+    const body = Buffer.isBuffer(request.body) ? request.body : Buffer.alloc(0);
+    const signature = header(request.headers["x-hub-signature-256"]);
+    if (target === null || target.secret === null || !verifySignature(target.secret, body, signature)) {
+      throw invalidSignature();
+    }
+
+    const event = header(request.headers["x-github-event"]);
+    if (event !== undefined && EVENT_NAME.test(event)) verified(event);
+    const deliveryId = header(request.headers["x-github-delivery"]);
+    if (event === undefined || !EVENT_NAME.test(event)) {
+      throw invalidWebhook("The X-GitHub-Event header is missing or malformed.");
+    }
+    if (deliveryId === undefined || !DELIVERY_ID.test(deliveryId)) {
+      throw invalidWebhook("The X-GitHub-Delivery header is missing or malformed.");
+    }
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(body.toString("utf8"));
+    } catch {
+      throw invalidWebhook("The payload is not valid JSON.");
+    }
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+      throw invalidWebhook("The payload must be a JSON object.");
+    }
+
+    // A correctly signed delivery for another repository means the secret was
+    // reused across hooks; refuse it rather than file events under the wrong repository.
+    const fullName = (payload as { repository?: { full_name?: unknown } }).repository?.full_name;
+    const { repository } = target;
+    if (typeof fullName !== "string" || fullName.toLowerCase() !== repositoryKey(repository.owner, repository.name)) {
+      throw repositoryMismatch();
+    }
+
+    const data = { repositoryId: repository.id, event, deliveryId };
+    // ping only confirms the hook is set up; there is nothing to normalize.
+    if (event === "ping") return { body: { data: { ...data, status: "pong" } }, outcome: "pong" as const };
+
+    const action = (payload as { action?: unknown }).action;
+    const result = await store.recordDelivery({
+      id: newId("dlv"),
+      workspaceId: repository.workspaceId,
+      repositoryId: repository.id,
+      deliveryId,
+      event,
+      action: typeof action === "string" && action.length >= 1 && action.length <= 100 ? action : null,
+      payload: body,
+      payloadSha256: createHash("sha256").update(body).digest("hex"),
+    });
+    const { delivery } = result;
+    request.log.info(
+      { repositoryId: repository.id, workspaceId: repository.workspaceId, event, deliveryId, outcome: result.outcome, recordId: delivery.id },
+      "webhook delivery recorded",
+    );
+    if (result.outcome === "conflict") throw deliveryConflict(delivery.id);
+    metrics.webhookBytes.inc({}, body.length);
+    span.setAttributes({ "repository.id": repository.id, "webhook.record_id": delivery.id });
+
+    // GitHub only needs a 2xx; 202 marks a new delivery, 200 a redelivery that changed nothing.
+    const status = result.outcome === "created" ? ("accepted" as const) : ("duplicate" as const);
+    return { body: { data: { ...data, status, recordId: delivery.id, receiveCount: delivery.receiveCount } }, outcome: status };
+  }
+
   void app.register(async (scope) => {
     // Keep the raw bytes in this scope only: the signature covers them exactly,
     // and re-serialized JSON would not match.
@@ -104,67 +190,27 @@ export function registerWebhookRoutes(app: FastifyInstance, store: Store): void 
       "/v1/webhooks/github/:repositoryId",
       { bodyLimit: MAX_WEBHOOK_BODY_BYTES },
       async (request, reply) => {
-        const { repositoryId } = request.params;
-        const target = looksLikeId("repo", repositoryId) ? await store.findWebhookTarget(repositoryId) : null;
-        const body = Buffer.isBuffer(request.body) ? request.body : Buffer.alloc(0);
-        const signature = header(request.headers["x-hub-signature-256"]);
-        if (target === null || target.secret === null || !verifySignature(target.secret, body, signature)) {
-          throw invalidSignature();
-        }
-
-        const event = header(request.headers["x-github-event"]);
-        const deliveryId = header(request.headers["x-github-delivery"]);
-        if (event === undefined || !EVENT_NAME.test(event)) {
-          throw invalidWebhook("The X-GitHub-Event header is missing or malformed.");
-        }
-        if (deliveryId === undefined || !DELIVERY_ID.test(deliveryId)) {
-          throw invalidWebhook("The X-GitHub-Delivery header is missing or malformed.");
-        }
-
-        let payload: unknown;
+        // Only a verified signature makes the event header trustworthy enough to label metrics with.
+        let event: string | undefined;
+        const span = tracer.startSpan("webhook.receive", request.span);
         try {
-          payload = JSON.parse(body.toString("utf8"));
-        } catch {
-          throw invalidWebhook("The payload is not valid JSON.");
+          const { body, outcome } = await receive(request, span, (verifiedEvent) => {
+            event = verifiedEvent;
+          });
+          metrics.webhookDeliveries.inc({ event: webhookEventLabel(event), outcome });
+          span.setAttributes({ "webhook.outcome": outcome });
+          reply.code(outcome === "accepted" ? 202 : 200);
+          return body;
+        } catch (error) {
+          const outcome = errorOutcome(error);
+          metrics.webhookDeliveries.inc({ event: webhookEventLabel(event), outcome });
+          span.setAttributes({ "webhook.outcome": outcome });
+          if (outcome === "error") span.fail(error);
+          throw error;
+        } finally {
+          if (event !== undefined) span.setAttributes({ "webhook.event": webhookEventLabel(event) });
+          span.end();
         }
-        if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
-          throw invalidWebhook("The payload must be a JSON object.");
-        }
-
-        // A correctly signed delivery for another repository means the secret was
-        // reused across hooks; refuse it rather than file events under the wrong repository.
-        const fullName = (payload as { repository?: { full_name?: unknown } }).repository?.full_name;
-        const { repository } = target;
-        if (typeof fullName !== "string" || fullName.toLowerCase() !== repositoryKey(repository.owner, repository.name)) {
-          throw repositoryMismatch();
-        }
-
-        const data = { repositoryId: repository.id, event, deliveryId };
-        // ping only confirms the hook is set up; there is nothing to normalize.
-        if (event === "ping") return { data: { ...data, status: "pong" } };
-
-        const action = (payload as { action?: unknown }).action;
-        const result = await store.recordDelivery({
-          id: newId("dlv"),
-          workspaceId: repository.workspaceId,
-          repositoryId: repository.id,
-          deliveryId,
-          event,
-          action: typeof action === "string" && action.length >= 1 && action.length <= 100 ? action : null,
-          payload: body,
-          payloadSha256: createHash("sha256").update(body).digest("hex"),
-        });
-        const { delivery } = result;
-        request.log.info(
-          { repositoryId: repository.id, workspaceId: repository.workspaceId, event, deliveryId, outcome: result.outcome, recordId: delivery.id },
-          "webhook delivery recorded",
-        );
-        if (result.outcome === "conflict") throw deliveryConflict(delivery.id);
-
-        // GitHub only needs a 2xx; 202 marks a new delivery, 200 a redelivery that changed nothing.
-        reply.code(result.outcome === "created" ? 202 : 200);
-        const status = result.outcome === "created" ? "accepted" : "duplicate";
-        return { data: { ...data, status, recordId: delivery.id, receiveCount: delivery.receiveCount } };
       },
     );
   });
